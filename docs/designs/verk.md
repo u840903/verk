@@ -95,9 +95,9 @@ the PR rather than in real time.
     judgment calls.
 *   **Changing or forking EGM.** verk doesn't edit EGM's files or ship
     modified copies of its skills.
-*   **Bypassing permission checks.** verk never uses
-    `--dangerously-skip-permissions`. It requires auto mode and checks for it
-    at preflight.
+*   **Bypassing permission checks on the host.** On the user's machine verk
+    requires auto mode and checks for it at preflight. It runs in bypass mode
+    only inside its own container (see "Running in a container").
 *   **Other deferred items:** several features per run, configurable stall
     thresholds, notifications outside the session, and Claude Cowork support.
 
@@ -194,9 +194,11 @@ A run goes through seven phases. Only the first two are attended.
 
 Preflight runs while the user is present. It checks, in order:
 
-1.  **Auto mode is active.** The model looks for Claude Code's auto-mode notice
-    in its own context, since a skill can't query the permission mode. If the
-    notice is absent, verk stops and asks the user to turn on auto mode.
+1.  **Permissions.** Either `VERK_CONTAINER=1` is set, which only verk's
+    container does, or auto mode is active. For auto mode, the model looks for
+    Claude Code's auto-mode notice in its own context, since a skill can't
+    query the permission mode. If neither holds, verk stops and asks the user
+    to turn on auto mode or use the container.
 2.  **The repo is ready.**
     - The working directory is a git repo with a clean working tree.
     - `origin` is a GitHub remote: `gh repo view` succeeds.
@@ -460,11 +462,39 @@ agents/verk-implementer.md             implementer subagent
 scripts/verk.py                        locate, check-empty, slug, state, check-plan, verify, stall
 tests/                                 unit tests and a manual checklist
 docs/designs/verk.md                   this design
+container/                             optional isolated runner: Dockerfile, firewall, run script
 README.md
 ```
 
 That's one skill, one agent, one script and three short reference files. Use
 this as the baseline when judging later growth.
+
+### Running in a container
+
+verk can run in a container instead of on the host. `container/run start
+<owner/repo>` creates a container from an image built from the verk checkout,
+applies a firewall, clones the target repo inside it, and opens Claude in
+`tmux` in bypass mode. The user answers brainstorm, detaches, and reattaches
+later with `container/run attach <owner/repo>`.
+
+*   **What it isolates.** The repo is cloned inside the container, not
+    bind-mounted, so model-written code can't touch the host's files or write
+    git hooks that later run on the host. Claude runs as an unprivileged user
+    without `sudo`, so it can't change the firewall.
+*   **Network.** Outbound traffic is allowed only to GitHub's published IP
+    ranges, Anthropic, and the npm and PyPI registries, plus any domains in
+    `VERK_ALLOW_DOMAINS`. Domains are resolved when the firewall is applied,
+    which `attach` repeats.
+*   **Credentials.** The container gets only two tokens: a fine-grained GitHub
+    token for the target repo (contents and pull requests) and a Claude token
+    from `claude setup-token`. Code in the container can read both, so their
+    scope is the limit of what a leak exposes.
+*   **Why bypass mode is acceptable here.** Prompts can't hang the run and no
+    command is refused, so the `refused` stall doesn't occur. The container,
+    the firewall and the scoped token take the place of auto mode's
+    classifier.
+*   **Limits.** The image is Linux. Toolchains beyond Node and Python are
+    installed by the run, inside the allowlist, or added to the image.
 
 ### Risks
 
@@ -485,7 +515,9 @@ this as the baseline when judging later growth.
     review.
 *   **Model-written code runs on the user's machine.** *Mitigation:* auto mode's
     classifier judges each command, the repo starts empty, and verk pushes only
-    its own branch.
+    its own branch. For stronger isolation, the user runs verk in its container
+    (see "Running in a container"), where the code can't reach the host's files
+    and outbound traffic is limited to an allowlist.
 *   **bruk's conventions skill isn't shipped yet, and its name is still open**
     in bruk's plan ("`conventions`, or a Swedish word"). Until it ships, verk
     shows a notice and logs most choices as `judgment`. If bruk picks another
@@ -612,9 +644,11 @@ The implement loop would also require egm-drift-report to pass.
 
 ## Non-Functional Requirements
 
-*   **Security & permissions**: verk never edits permission settings or
-    bypasses them. Model-written code and check commands run under auto mode's
-    classifier. verk pushes only `verk/<slug>`, plus, with consent, one empty
+*   **Security & permissions**: verk never edits permission settings. On the
+    host, model-written code and check commands run under auto mode's
+    classifier. In verk's container they run in bypass mode, isolated from the
+    host's files, behind an outbound allowlist, with a GitHub token scoped to
+    the one target repo. verk pushes only `verk/<slug>`, plus, with consent, one empty
     initial commit to `main` in a repo with no commits. It never merges.
 *   **Cost**: Phase 1 runs about 8 agents (a synthesizer and 7 reviewers).
     Phase 3 runs 10 reviewers plus up to 4 synthesizers, more if a synthesizer
@@ -685,7 +719,8 @@ target repo as the working directory.
         prompt. If it's empty, ask for one.
     2.  **Phase 0, Preflight.** Run the checks from the Technical Plan in order.
         Stop at the first failure with one line naming the check and its fix.
-        - **Check 1:** look for the auto-mode notice in context.
+        - **Check 1:** pass if `printenv VERK_CONTAINER` prints `1`, or if
+          the auto-mode notice is in context.
         - **Check 2:** `git status --porcelain` is empty, `gh repo view`
           succeeds, and `gh auth status` succeeds.
         - **Check 3:** `V check-empty`.
@@ -1105,6 +1140,41 @@ target repo as the working directory.
 
 *   **Type / Scope**: Ignore rules.
 *   **Proposed Changes**: `__pycache__/`.
+
+#### 14. `container/Dockerfile` (Create)
+
+*   **Type / Scope**: The container image, built from the repo root.
+*   **Proposed Changes**: Based on `node:22-bookworm`. Installs git, `gh`,
+    tmux, Python, `uv`, `iptables`, `ipset`, `dig` and `jq`; Claude Code with
+    the native installer; EGM and bruk from their marketplaces. Copies the
+    checkout to `/opt/verk`, loaded with `--plugin-dir`. Runs as `node`
+    without `sudo`, with `VERK_CONTAINER=1`.
+
+#### 15. `container/init-firewall.sh` (Create)
+
+*   **Type / Scope**: The outbound allowlist, run as root.
+*   **Proposed Changes**: Flushes and rebuilds the rules on every run. Allows
+    loopback, DNS, established connections, GitHub's `web`, `api` and `git`
+    ranges from `api.github.com/meta`, and the resolved addresses of the
+    allowlisted domains plus `VERK_ALLOW_DOMAINS`. Rejects everything else,
+    and all IPv6. Fails if a non-allowlisted site is reachable or GitHub
+    isn't.
+
+#### 16. `container/run` (Create)
+
+*   **Type / Scope**: The host-side launcher.
+*   **Proposed Changes**: Subcommands `build`, `start <owner/repo>`,
+    `attach <owner/repo>` and `rm <owner/repo>`. `start` requires `GH_TOKEN`
+    and `CLAUDE_CODE_OAUTH_TOKEN` and passes them by name, adds the host's git
+    identity, adds `NET_ADMIN` and `NET_RAW`, applies the firewall, clones the
+    repo and attaches. `attach` starts the container if needed, reapplies the
+    firewall, and runs `tmux new-session -A` with
+    `claude --plugin-dir /opt/verk --permission-mode bypassPermissions`.
+
+#### 17. `.dockerignore` (Create)
+
+*   **Type / Scope**: Keeps `.git`, `.verk/` and local review files out of the
+    image.
 
 ### Verification Plan
 
