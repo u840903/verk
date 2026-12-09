@@ -33,9 +33,13 @@ References, read when the steps say so:
 Run these checks in order. Stop at the first failure, with one line that names
 the check and its fix. Create nothing until every check passes.
 
-1.  **Auto mode.** Look in your context for Claude Code's notice that auto
-    mode is active. If it isn't there, stop: "Turn on auto mode (Shift+Tab),
-    then run /verk again."
+1.  **Permissions.** Pass if either holds:
+    - `printenv VERK_CONTAINER` prints `1`. verk's container (`container/run`)
+      sets it and starts Claude in bypass mode behind an outbound firewall.
+    - Your context has Claude Code's notice that auto mode is active.
+
+    Otherwise stop: "Turn on auto mode (Shift+Tab), or run verk in its
+    container (`container/run`), then run /verk again."
 2.  **Repo.**
     - `git status --porcelain` prints nothing.
     - `gh repo view` succeeds, which means `origin` is on GitHub.

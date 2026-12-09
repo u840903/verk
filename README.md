@@ -21,7 +21,7 @@ verk needs:
 - Claude Code 2.1.271 or later
 - [EGM](https://github.com/google/elephant-goldfish-model) 0.2.0, installed and enabled (`claude plugin install egm@egm`)
 - the GitHub CLI, logged in (`gh auth login`)
-- auto mode turned on in the session (Shift+Tab)
+- auto mode turned on in the session (Shift+Tab), or verk's [container](#running-in-a-container)
 
 Restart Claude Code after updating EGM, so EGM's reviewer agents match the installed version.
 
@@ -48,6 +48,26 @@ If it stalls (the same failures 3 rounds in a row, 10 rounds used, a command ref
 
 If the [bruk](https://github.com/u840903/bruk) plugin is installed and has its `conventions` skill, verk reads it when it has to choose something the brief doesn't settle. Without it, those choices are logged as judgment calls.
 
+### Running in a container
+
+verk runs model-written code without asking you. To keep that code away from your files, run verk in its container ([Docker](https://www.docker.com/) or [OrbStack](https://orbstack.dev/)). The repo is cloned inside the container, Claude runs as a user without `sudo`, and outbound traffic is limited to GitHub, Anthropic, npm and PyPI. Because of that, Claude runs in bypass mode there, so no command waits for a prompt.
+
+You need two tokens in your shell:
+
+- `GH_TOKEN`: a [fine-grained token](https://github.com/settings/personal-access-tokens/new) for the target repo only, with read and write access to Contents and Pull requests. Code in the container can read it, so don't use a token that reaches your other repos.
+- `CLAUDE_CODE_OAUTH_TOKEN`: from `claude setup-token`.
+
+From a clone of verk:
+
+```sh
+container/run build
+container/run start u840903/my-empty-repo
+```
+
+You land in Claude inside `tmux`. Run `/verk <prompt>` and answer brainstorm. Detach with `Ctrl-b d` and walk away. Come back with `container/run attach u840903/my-empty-repo`, and delete the container with `container/run rm u840903/my-empty-repo` once the PR is open.
+
+To allow more domains (another package registry, say), set `VERK_ALLOW_DOMAINS="example.org other.example"` before `start`. The image is Linux, so builds that need macOS won't work.
+
 ### Undoing a run
 
 Close the PR, delete the remote and local `verk/<slug>` branch, and delete `.verk/`. An initial commit pushed to `main` stays.
@@ -64,6 +84,7 @@ Close the PR, delete the remote and local `verk/<slug>` branch, and delete `.ver
 python3 -m unittest discover -s tests
 python3 -m py_compile scripts/verk.py
 claude plugin validate .claude-plugin/plugin.json
+container/run build
 ```
 
 Load a checkout with `claude --plugin-dir .`. Before a release, run the [manual end-to-end test](tests/MANUAL.md). The design is in [docs/designs/verk.md](docs/designs/verk.md). Report problems in [issues](https://github.com/u840903/verk/issues).

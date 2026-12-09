@@ -60,7 +60,20 @@ In a near-empty repo, check that verk stops before creating anything:
   `skills/verk/references/gates.md`, verk asks whether to proceed instead of
   stopping.
 
-## 5. Record
+## 5. Container (new repo)
+
+1.  `container/run build`, then `container/run start <owner/repo>` with
+    `GH_TOKEN` (fine-grained, that repo only) and `CLAUDE_CODE_OAUTH_TOKEN` set.
+    - [ ] `init-firewall: ok` is printed and Claude opens in `tmux`.
+2.  Run the happy path from step 1. Detach (`Ctrl-b d`) after brainstorm.
+3.  `container/run attach <owner/repo>` later.
+    - [ ] The session is still there, and the run ends with a PR.
+4.  In a second `tmux` window in the container:
+    - [ ] `curl -sS --max-time 5 https://www.wikipedia.org` fails.
+    - [ ] `iptables -F` fails with a permission error.
+    - [ ] `gh repo view <another of your repos>` fails (token scope).
+
+## 6. Record
 
 - Token use for the happy path (from `/cost`):
 - Wall-clock time from the end of brainstorm to the PR:
