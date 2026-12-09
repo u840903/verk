@@ -1,0 +1,10 @@
+{
+  "name": "verk",
+  "version": "0.1.0",
+  "description": "Claude Code plugin that takes an EGM brainstorm to a pull request with passing checks",
+  "author": {
+    "name": "u840903"
+  },
+  "repository": "https://github.com/u840903/verk",
+  "agents": ["./agents/verk-implementer.md"]
+}

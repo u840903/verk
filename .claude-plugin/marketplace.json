@@ -1,0 +1,14 @@
+{
+  "name": "verk",
+  "owner": {
+    "name": "u840903"
+  },
+  "description": "Claude Code plugin that takes an EGM brainstorm to a pull request with passing checks",
+  "plugins": [
+    {
+      "name": "verk",
+      "source": "./",
+      "description": "Claude Code plugin that takes an EGM brainstorm to a pull request with passing checks"
+    }
+  ]
+}
