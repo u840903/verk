@@ -1,6 +1,8 @@
-# DECISIONS.md format
+# Decisions file format
 
-`DECISIONS.md` lives at the target repo's root. It lists every choice verk
+The decisions file is `docs/designs/<slug>.decisions.md`, next to the design
+doc. (Runs started by verk 0.1.0 use `DECISIONS.md` at the repo root; the
+path is `decisions_file` in `.verk/state.json`.) It lists every choice verk
 made without the user, so the user can review them in the PR.
 
 ## Header
@@ -11,8 +13,7 @@ Create the file with this header if it doesn't exist:
 # Decisions made by verk
 
 Choices made without the user while designing and building
-[docs/designs/<slug>.md](docs/designs/<slug>.md). Review the `judgment`
-entries first.
+[<slug>.md](<slug>.md). Review the `judgment` entries first.
 ```
 
 ## Entry
@@ -22,7 +23,7 @@ entries first.
 *   **Phase / gate:** <skill and step, or "implement round <round>">, <gate name>
 *   **Options:** <a>; <b>; <c>
 *   **Chosen:** <option>
-*   **Source:** brief: "<quote>" | convention: "<file>: <rule>" | judgment | judgment (unlisted gate)
+*   **Source:** brief: "<quote>" | repo: "<file>: <rule>" | repo: pattern in <paths> | convention: "<file>: <rule>" | judgment | judgment (unlisted gate)
 *   **Why:** <one or two sentences>
 ```
 
@@ -32,4 +33,4 @@ entries first.
 - Append entries; never edit or delete earlier ones.
 - Log a decision before acting on it.
 - In the PR body, entries are ordered by source: `judgment (unlisted gate)`,
-  `judgment`, `convention`, `brief`, with ties broken by D number.
+  `judgment`, `repo`, `convention`, `brief`, with ties broken by D number.

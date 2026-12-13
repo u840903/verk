@@ -6,8 +6,9 @@ Claude Code plugin that takes an EGM brainstorm to a pull request with passing c
 
 You answer the questions of [EGM](https://github.com/google/elephant-goldfish-model)'s brainstorm. verk then drafts the design, has EGM's reviewers check it, builds it on a new branch, and keeps fixing until the design's checks pass. It opens a pull request that lists every decision it made without you. It comes back to you only if it gets stuck.
 
-- **Every choice is logged.** Each gate verk answers for you goes into `DECISIONS.md` with the options, the choice and its source, and the PR lists the judgment calls first ([format](skills/verk/references/decisions.md)).
+- **Every choice is logged.** Each gate verk answers for you goes into a decisions file next to the design, with the options, the choice and its source, and the PR lists the judgment calls first ([format](skills/verk/references/decisions.md)).
 - **A script decides when it's done.** The design doc's checks are shell commands; `verk.py` runs them and counts repeated failures, so pass, fail and stall don't depend on the model ([tests](tests/test_verk.py)).
+- **Existing code keeps working.** In an existing repo, verk runs the checks on the base branch first. A check that passed there must still pass, and only new test failures block the run ([tests](tests/test_verk.py)).
 
 ## Install
 
@@ -27,16 +28,19 @@ Restart Claude Code after updating EGM, so EGM's reviewer agents match the insta
 
 ## Usage
 
-In a clone of an empty or near-empty GitHub repo (a README, a license, `.gitignore` and `.github/` are fine):
+In a clone of a GitHub repo, empty or with existing code:
 
 ```text
 /verk a CLI that converts CSV files to JSON
 ```
 
 1. **Preflight.** verk checks auto mode, a clean tree, `gh`, and EGM. In a repo with no commits, it asks once whether it may push an empty initial commit to `main`.
-2. **Brainstorm.** EGM asks you about the problem and scope, and writes a brief. Confirm it.
-3. **Unattended.** verk drafts `docs/designs/<slug>.md`, runs EGM's review and applies one round of fixes, then implements the design on `verk/<slug>`, one round at a time, until every check passes.
-4. **Pull request.** You come back to a PR with the design, `DECISIONS.md`, the code and the tests.
+2. **Existing code only: scan and probe.** verk reads the codebase into a summary that every later step gets, then runs the repo's own install, build and test commands on the base branch. If one fails, it asks whether to go on or stop and fix the environment.
+3. **Brainstorm.** EGM asks you about the problem and scope, and writes a brief. In an existing repo it also settles which paths may change, and any measured target, such as a speed budget. Confirm the brief.
+4. **Unattended.** verk drafts `docs/designs/<slug>.md`, runs EGM's review and applies one round of fixes, then implements the design on `verk/<slug>`, one round at a time, until every check passes. In an existing repo it first records which checks pass on the base code and measures any target there.
+5. **Pull request.** You come back to a PR with the design, its decisions file (`docs/designs/<slug>.decisions.md`), the code and the tests. In an existing repo the check table shows the base branch next to the result.
+
+Checks verk can't run, such as frame pacing on a real display, are listed in the PR as tasks for you. If the only thing left is a measured target verk couldn't reach, it opens a draft PR titled "Evaluation: …" with the numbers per round instead of asking you; close it if the change isn't worth it.
 
 If it stalls (the same failures 3 rounds in a row, 10 rounds used, a command refused, or an EGM step failing), it asks you one question: give a hint, allow more rounds, retry, or stop. If you closed the session, open a new one in the repo and run:
 
@@ -61,12 +65,12 @@ From a clone of verk:
 
 ```sh
 container/run build
-container/run start u840903/my-empty-repo
+container/run start u840903/my-repo
 ```
 
-You land in Claude inside `tmux`. Run `/verk <prompt>` and answer brainstorm. Detach with `Ctrl-b d` and walk away. Come back with `container/run attach u840903/my-empty-repo`, and delete the container with `container/run rm u840903/my-empty-repo` once the PR is open.
+You land in Claude inside `tmux`. Run `/verk <prompt>` and answer brainstorm. Detach with `Ctrl-b d` and walk away. Come back with `container/run attach u840903/my-repo`, and delete the container with `container/run rm u840903/my-repo` once the PR is open.
 
-To allow more domains (another package registry, say), set `VERK_ALLOW_DOMAINS="example.org other.example"` before `start`. The image is Linux, so builds that need macOS won't work.
+To allow more domains (another package registry, say), set `VERK_ALLOW_DOMAINS="example.org other.example"` before `start`. The image is Linux, so builds that need macOS won't work. Neither will a repo that depends on files outside its own checkout (such as `file:../other` in `package.json`), or checks that need a GPU or a display; preflight shows this before you leave.
 
 ### Undoing a run
 
@@ -74,7 +78,8 @@ Close the PR, delete the remote and local `verk/<slug>` branch, and delete `.ver
 
 ### Limits
 
-- Empty or near-empty repos only.
+- Tests that already fail on the base branch are reported, not fixed. Without a way to tell which tests fail (a `fail_regex` in the plan), a suite that already fails can't catch new breakage; the PR lists it first.
+- Checks that need real hardware or a person aren't run; the PR lists them for you.
 - One review round on the design; the design is frozen before any code is written.
 - The model writes both the code and the tests. Read the tests in the PR.
 

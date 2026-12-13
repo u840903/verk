@@ -37,14 +37,20 @@ stress-test the design, and write no production code before Phase 5.
 3.  For every other choice, answer from the first of these that covers it:
     1.  a decision recorded in the brainstorm brief
         (`.verk/egm/concepts_brief.md`);
-    2.  a rule in the conventions directory (its `SKILL.md`, and
+    2.  in an existing repo, a rule in the repo's own instruction files (as
+        quoted in `.verk/codebase.md`; check the file itself), or a pattern
+        the existing code follows consistently;
+    3.  a rule in the conventions directory (its `SKILL.md`, and
         `<language>.md` for the chosen language);
-    3.  your own judgment.
+    4.  your own judgment.
 
     The brief comes first because it holds the user's specific decision for
-    this feature, while a convention is a general rule.
-4.  Log every answer from step 3 in `DECISIONS.md` (format in `decisions.md`)
-    before you continue. Its source is `brief`, `convention` or `judgment`. A
+    this feature. The repo comes before the conventions because a codebase's
+    own rules and patterns are what its maintainers expect, while the
+    conventions are the user's defaults for new code.
+4.  Log every answer from step 3 in the decisions file (format in
+    `decisions.md`) before you continue. Its source is `brief`, `repo`,
+    `convention` or `judgment`. A
     gate that isn't in the table and isn't an approval gate is logged as
     `judgment (unlisted gate)`. Fixed answers and approvals aren't logged.
 
@@ -61,7 +67,7 @@ These are the only gates with a fixed answer:
 | egm-draft | 1.5 | Author fallback (asked only when the brief, `git config user.name` and `GIT_AUTHOR_NAME` all fail) | "verk" |
 | egm-draft | 6.1 | Reconcile against the brief | Follow the brief. Log each contradiction as a `brief` entry. |
 | egm-draft | 6.2 | Where to save | Skipped: verk starts egm-draft with the target file `docs/designs/<slug>.md`. |
-| egm-review | 1–2 | Target, context, preset | The design doc; "no additional context"; `Step: uninterrupted`. |
+| egm-review | 1–2 | Target, context, preset | The design doc; "no additional context" in an empty repo, or `.verk/codebase.md` in an existing repo; `Step: uninterrupted`. |
 | egm-review | 1.3 | Links outside the working directory, or URLs | Leave them all out, as EGM's unattended rule says. |
 | egm-resolve | 4 | Resolution gate | The resolve instruction below, given as a custom instruction. |
 
