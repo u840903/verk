@@ -28,6 +28,7 @@ class RepoTest(unittest.TestCase):
         sh(self.repo, "git", "config", "user.name", "Test")
         self.registry = Path(self.tmp.name) / "installed_plugins.json"
         self.write_registry({})
+        self.home = Path(self.tmp.name) / "verk-home"
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -35,10 +36,18 @@ class RepoTest(unittest.TestCase):
     def write_registry(self, plugins):
         self.registry.write_text(json.dumps({"version": 2, "plugins": plugins}))
 
+    def env(self, **extra):
+        """The environment for verk.py: a fake registry and a temp VERK_HOME, so
+        tests never touch ~/.verk, and no container or session variables."""
+        env = dict(os.environ, VERK_PLUGINS_FILE=str(self.registry), VERK_HOME=str(self.home))
+        env.pop("VERK_CONTAINER", None)
+        env.pop("CLAUDE_CODE_SESSION_ID", None)
+        env.update(extra)
+        return env
+
     def run_verk(self, *args, expect=0):
-        env = dict(os.environ, VERK_PLUGINS_FILE=str(self.registry))
         proc = subprocess.run([sys.executable, str(SCRIPT), *args], cwd=self.repo,
-                              capture_output=True, text=True, env=env)
+                              capture_output=True, text=True, env=self.env())
         if expect is not None:
             self.assertEqual(proc.returncode, expect, proc.stdout + proc.stderr)
         return proc
@@ -148,7 +157,7 @@ class StateTest(RepoTest):
         self.assertIsNone(s["test_count"])
         self.assertIsNone(s["conventions"])
         self.assertEqual(s["hints"], [])
-        self.assertEqual((s["version"], s["kind"], s["mode"]), (2, "empty", "build"))
+        self.assertEqual((s["version"], s["kind"], s["mode"]), (3, "empty", "build"))
         self.assertEqual(s["decisions_file"], "docs/designs/demo.decisions.md")
         self.assertIsNone(s["baseline"])
 
@@ -554,8 +563,7 @@ class StopHookTest(RepoTest):
         self.init_state()
 
     def hook(self, session="s1", cwd=None, raw=None):
-        env = dict(os.environ, VERK_PLUGINS_FILE=str(self.registry))
-        env.pop("CLAUDE_CODE_SESSION_ID", None)
+        env = self.env()
         stdin = raw if raw is not None else json.dumps(
             {"session_id": session, "cwd": str(cwd or self.repo),
              "hook_event_name": "Stop", "stop_hook_active": False})
@@ -613,7 +621,7 @@ class StopHookTest(RepoTest):
         self.assertIsNone(self.hook())
 
     def test_set_session_from_env_and_placeholder(self):
-        env = dict(os.environ, VERK_PLUGINS_FILE=str(self.registry), CLAUDE_CODE_SESSION_ID="env-id")
+        env = self.env(CLAUDE_CODE_SESSION_ID="env-id")
         subprocess.run([sys.executable, str(SCRIPT), "state", "set-session"], cwd=self.repo,
                        env=env, check=True, capture_output=True)
         self.assertEqual(self.state()["session_id"], "env-id")

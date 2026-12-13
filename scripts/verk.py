@@ -8,6 +8,7 @@ non-zero on error.
 from __future__ import annotations
 
 import argparse
+import errno
 import fnmatch
 import json
 import os
@@ -16,10 +17,13 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import time
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 STATE_PATH = Path(".verk/state.json")
-STATE_VERSION = 2
+STATE_VERSION = 3
 PHASES = ("preflight", "brainstorm", "draft", "review", "freeze",
           "implement", "pr", "done", "stopped")
 KINDS = ("empty", "existing")
@@ -60,6 +64,44 @@ V1_DEFAULTS = {
     "harness_commit": None,
     "session_id": None,
 }
+# Keys added in state version 3 (the live view). A run id is never invented on
+# load: set-session gives an old run one when it resumes.
+V3_DEFAULTS = {
+    "run_id": None,
+    "started_at": None,
+    "updated_at": None,
+    "finished_at": None,
+    "pr_url": None,
+}
+STATE_DEFAULTS = dict(V1_DEFAULTS, **V3_DEFAULTS)
+FINISHED_PHASES = ("done", "stopped")
+
+# ---- live view: run index and event log
+RUN_INDEX_LIMIT = 200
+EVENTS_NAME = "events.jsonl"
+EVENTS_OLD_NAME = "events.1.jsonl"
+EVENTS_LOCK_NAME = "events.lock"
+EVENTS_ROTATE_BYTES = 1024 * 1024
+EVENT_MAX_BYTES = 4096
+EVENT_LOCK_SECONDS = 1.0
+# Character limits of the free-text event fields, '…' included.
+TEXT_LIMITS = {"summary": 160, "detail": 600, "first_error_line": 300,
+               "description": 120, "prompt": 600, "answer": 800}
+SHRINK_ORDER = ("answer", "prompt", "detail")
+REDACTED = "[redacted]"
+SECRET_RES = (
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]+"),
+    re.compile(r"\bsk-ant-[A-Za-z0-9_-]+"),
+    re.compile(r"\bxox[abpr]-[A-Za-z0-9-]+"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+)
+SECRET_VALUE_RES = (
+    re.compile(r"(\bBearer\s+)[^\s'\"]+"),
+    re.compile(r"(\b(?:token|secret|password|api_key)\s*[=:]\s*)[^\s'\",;&]+", re.IGNORECASE),
+)
+BASE64_RE = re.compile(r"[A-Za-z0-9+/]{32,}={0,2}")
+GIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
 
 
 class VerkError(Exception):
@@ -97,26 +139,201 @@ def emit(value) -> None:
         print(json.dumps(value, indent=2, sort_keys=True))
 
 
-def load_state() -> dict:
-    if not STATE_PATH.exists():
-        raise VerkError("no verk state in this repository (.verk/state.json)", 3)
-    state = json.loads(STATE_PATH.read_text())
-    for key, value in V1_DEFAULTS.items():
+def backfill(state: dict) -> dict:
+    for key, value in STATE_DEFAULTS.items():
         state.setdefault(key, value)
     return state
 
 
+def load_state() -> dict:
+    if not STATE_PATH.exists():
+        raise VerkError("no verk state in this repository (.verk/state.json)", 3)
+    return backfill(json.loads(STATE_PATH.read_text()))
+
+
+def atomic_write(path, text: str) -> None:
+    """Write text to path so a reader sees the old or the new file, never half."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix="." + path.stem + "-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def save_state(state: dict) -> None:
-    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=STATE_PATH.parent, prefix=".state-", suffix=".json")
-    with os.fdopen(fd, "w") as fh:
-        json.dump(state, fh, indent=2, sort_keys=True)
-        fh.write("\n")
-    os.replace(tmp, STATE_PATH)
+    state["version"] = STATE_VERSION
+    state["updated_at"] = now_iso()
+    atomic_write(STATE_PATH, json.dumps(state, indent=2, sort_keys=True) + "\n")
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def verk_home() -> Path:
+    override = os.environ.get("VERK_HOME")
+    return Path(override) if override else Path.home() / ".verk"
 
 
 def is_number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+# ---------------------------------------------------------------- events
+
+def truncate(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    return text[:limit - 1] + "\u2026"
+
+
+def _mask_base64(match) -> str:
+    run = match.group(0)
+    if GIT_SHA_RE.fullmatch(run):
+        return run  # a git commit id, not a secret
+    if re.search(r"\d", run) and re.search(r"[A-Za-z]", run):
+        return REDACTED
+    return run
+
+
+def redact(text, limit=None):
+    """Mask secrets in free text, then cut it to limit characters."""
+    if text is None:
+        return None
+    text = str(text)
+    for regex in SECRET_RES:
+        text = regex.sub(REDACTED, text)
+    for regex in SECRET_VALUE_RES:
+        text = regex.sub(lambda m: m.group(1) + REDACTED, text)
+    text = BASE64_RE.sub(_mask_base64, text)
+    return truncate(text, limit) if limit else text
+
+
+def _event_line(event: dict) -> bytes:
+    return (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def build_event(session, source: str, kind: str, summary: str, fields: dict) -> dict:
+    event = {"v": 1, "ts": now_iso(), "session": session, "source": source,
+             "kind": kind, "summary": redact(summary, TEXT_LIMITS["summary"])}
+    for key, value in fields.items():
+        if key in TEXT_LIMITS and value is not None:
+            value = redact(value, TEXT_LIMITS[key])
+        event[key] = value
+    # Halve the long excerpts in turn until the line fits.
+    while len(_event_line(event)) > EVENT_MAX_BYTES:
+        shrunk = False
+        for key in SHRINK_ORDER:
+            value = event.get(key)
+            if isinstance(value, str) and len(value) > 1:
+                event[key] = truncate(value, len(value) // 2)
+                shrunk = True
+                if len(_event_line(event)) <= EVENT_MAX_BYTES:
+                    break
+        if not shrunk:
+            return None
+    return event
+
+
+def _lock(fh) -> bool:
+    import fcntl
+    deadline = time.monotonic() + EVENT_LOCK_SECONDS
+    while True:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError as exc:
+            if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                return False
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
+
+
+def append_event(repo_dir, kind: str, summary: str, *, source: str = "verk", **fields) -> None:
+    """Append one line to <repo_dir>/.verk/events.jsonl. Never raises.
+
+    Writes only when the repo has a verk run (.verk/state.json exists), so a
+    repo without a run never gets a .verk folder.
+    """
+    try:
+        verk_dir = Path(repo_dir) / ".verk"
+        state_file = verk_dir / "state.json"
+        if not state_file.exists():
+            return
+        try:
+            session = json.loads(state_file.read_text()).get("session_id")
+        except Exception:  # noqa: BLE001
+            session = None
+        event = build_event(session, source, kind, summary, fields)
+        if event is None:
+            return
+        line = _event_line(event)
+        with open(verk_dir / EVENTS_LOCK_NAME, "a") as lock:
+            if not _lock(lock):
+                return
+            path = verk_dir / EVENTS_NAME
+            try:
+                if path.stat().st_size >= EVENTS_ROTATE_BYTES:
+                    os.replace(path, verk_dir / EVENTS_OLD_NAME)
+            except FileNotFoundError:
+                pass
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+            try:
+                os.write(fd, line)
+            finally:
+                os.close(fd)
+    except Exception:  # noqa: BLE001
+        return
+
+
+# ---------------------------------------------------------------- run index
+
+def new_run_id() -> str:
+    return uuid.uuid4().hex[:12]
+
+
+def prune_index(runs: Path, limit: int = RUN_INDEX_LIMIT) -> None:
+    entries = []
+    for path in runs.glob("*.json"):
+        try:
+            registered = json.loads(path.read_text()).get("registered_at") or ""
+        except Exception:  # noqa: BLE001
+            registered = ""
+        entries.append((str(registered), path.name, path))
+    entries.sort()
+    for _, _, path in entries[:max(0, len(entries) - limit)]:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def register_run(state: dict, repo, prune: bool = False) -> None:
+    """Write verk_home()/runs/<run_id>.json for this run. Never raises."""
+    try:
+        run_id = state.get("run_id")
+        if not run_id:
+            return
+        runs = verk_home() / "runs"
+        entry = {"v": 1, "repo": os.path.realpath(str(repo)), "slug": state.get("slug"),
+                 "run_id": run_id, "started_at": state.get("started_at"),
+                 "registered_at": now_iso()}
+        atomic_write(runs / f"{run_id}.json", json.dumps(entry, sort_keys=True) + "\n")
+        if prune:
+            prune_index(runs)
+    except Exception as exc:  # noqa: BLE001
+        print(f"verk: warning: could not write the run index: {exc}", file=sys.stderr)
 
 
 # ---------------------------------------------------------------- locate
@@ -196,9 +413,33 @@ def cmd_slug(args) -> None:
 
 # ---------------------------------------------------------------- state
 
+def archive_verk_dir() -> None:
+    """Move an earlier run's .verk/ entries (except old/) to .verk/old/<stamp>/."""
+    verk_dir = STATE_PATH.parent
+    old = verk_dir / "old"
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    target, n = old / stamp, 2
+    while target.exists():
+        target = old / f"{stamp}-{n}"
+        n += 1
+    target.mkdir(parents=True)
+    for entry in sorted(verk_dir.iterdir()):
+        if entry.name != "old":
+            os.rename(entry, target / entry.name)
+
+
+def set_phase(state: dict, phase: str) -> None:
+    state["phase"] = phase
+    if phase in FINISHED_PHASES:
+        state["finished_at"] = now_iso()
+
+
 def cmd_state(args) -> None:
     action = args.action
+    here = Path.cwd()
     if action == "init":
+        if STATE_PATH.exists():
+            archive_verk_dir()
         state = {
             "version": STATE_VERSION,
             "phase": "preflight",
@@ -223,8 +464,20 @@ def cmd_state(args) -> None:
             "test_count": None,
             "stall": None,
             "hints": [],
+            "run_id": new_run_id(),
+            "started_at": now_iso(),
+            "updated_at": None,
+            "finished_at": None,
+            "pr_url": None,
         }
+        env_session = os.environ.get("CLAUDE_CODE_SESSION_ID")
+        if env_session:
+            state["session_id"] = env_session
         save_state(state)
+        register_run(state, here, prune=True)
+        append_event(here, "run_started", f"run started: {args.slug}",
+                     slug=args.slug, run_id=state["run_id"])
+        append_event(here, "phase", "phase: preflight", phase="preflight")
         emit(state)
         return
 
@@ -232,11 +485,13 @@ def cmd_state(args) -> None:
     if action == "get":
         emit(state if args.key is None else state.get(args.key))
         return
+    events, register = [], False
     if action == "set":
         key, _, value = args.assignment.partition("=")
         if key != "phase" or value not in PHASES:
             raise VerkError(f"only phase=<{'|'.join(PHASES)}> can be set")
-        state["phase"] = value
+        set_phase(state, value)
+        events = [("phase", f"phase: {value}", {"phase": value})]
     elif action == "set-freeze":
         state["freeze_commit"] = state["round_commit"] = head()
         try:
@@ -244,6 +499,8 @@ def cmd_state(args) -> None:
         except VerkError:
             harness = None  # check-plan runs before freeze; a missing plan has no harness
         state["mode"] = "harness" if harness else "build"
+        commit = state["freeze_commit"]
+        events = [("freeze", f"design frozen at {commit[:7]}", {"commit": commit})]
     elif action == "set-session":
         session = args.session_id
         if not session or session.startswith("${"):  # placeholder left unsubstituted
@@ -251,10 +508,22 @@ def cmd_state(args) -> None:
         if not session:
             raise VerkError("no session id: pass one, or run inside Claude Code")
         state["session_id"] = session
+        if not state.get("run_id"):
+            # A run started before the live view: give it an id now.
+            state["run_id"] = new_run_id()
+            state["started_at"] = state.get("started_at") or now_iso()
+        register = True
+        events = [("session", "session recorded", {})]
+    elif action == "set-pr":
+        state["pr_url"] = args.url
+        events = [("pr_opened", "PR opened", {"url": args.url})]
     elif action == "set-stall":
         state["stall"] = {"reason": args.reason, "detail": args.detail}
+        events = [("stall_raised", f"stalled: {args.reason}",
+                   {"reason": args.reason, "detail": args.detail})]
     elif action == "answer-stall":
         choice = args.choice
+        events = [("stall_answered", f"stall answered: {choice}", {"choice": choice})]
         if choice == "hint":
             if not args.text:
                 raise VerkError("answer-stall hint needs the hint text")
@@ -268,8 +537,13 @@ def cmd_state(args) -> None:
         elif choice == "retry":
             state["stall"] = None
         elif choice == "stop":
-            state["phase"] = "stopped"
+            set_phase(state, "stopped")
+            events.append(("phase", "phase: stopped", {"phase": "stopped"}))
     save_state(state)
+    if register:
+        register_run(state, here)
+    for kind, summary, fields in events:
+        append_event(here, kind, summary, **fields)
     emit(state)
 
 
@@ -438,6 +712,37 @@ def cmd_check_plan(args) -> None:
 
 
 # ---------------------------------------------------------------- verify
+
+def check_events(repo_dir, round_label):
+    """An on_check callback for run_plan that logs each check."""
+    def on_check(stage, check, result):
+        if check_kind(check) == "manual":
+            return
+        cid = check.get("id")
+        if stage == "started":
+            append_event(repo_dir, "check_started", f"check {cid} started",
+                         round=round_label, check=cid)
+            return
+        passed = bool(result.get("passed"))
+        line = result.get("first_error_line") or ""
+        summary = f"check {cid} passed" if passed else f"check {cid} failed: {line}"
+        append_event(repo_dir, "check_finished", summary, round=round_label, check=cid,
+                     passed=passed, first_error_line=line)
+    return on_check
+
+
+def logged_run_plan(plan: dict, root: Path, mode: str, state, round_label):
+    """run_plan with verify_started/check_*/verify_finished events."""
+    here = Path.cwd()
+    append_event(here, "verify_started", f"verify round {round_label} started",
+                 round=round_label)
+    return run_plan(plan, root, mode, state, on_check=check_events(here, round_label))
+
+
+def log_verify_finished(round_label, ok: bool) -> None:
+    append_event(Path.cwd(), "verify_finished",
+                 f"verify round {round_label} {'passed' if ok else 'failed'}",
+                 round=round_label, passed=ok)
 
 def tail(text: str) -> str:
     return "\n".join(text.splitlines()[-TAIL_LINES:])
@@ -641,10 +946,14 @@ def harness_report(plan: dict, state: dict) -> bool:
     return diff.returncode != 0
 
 
-def run_plan(plan: dict, root: Path, mode: str, state) -> tuple:
+def run_plan(plan: dict, root: Path, mode: str, state, on_check=None) -> tuple:
     checks, counts = [], []
     for check in plan["checks"]:
+        if on_check:
+            on_check("started", check, None)
         result, count = run_check(check, root, mode, state)
+        if on_check:
+            on_check("finished", check, result)
         checks.append(result)
         if count is not None:
             counts.append(count)
@@ -658,7 +967,8 @@ def cmd_verify(args) -> None:
         errors = plan_errors(plan, probe=True)
         if errors:
             raise VerkError("invalid plan: " + "; ".join(errors))
-        checks, count = run_plan(plan, root, "probe", None)
+        round_label = "probe"
+        checks, count = logged_run_plan(plan, root, "probe", None, round_label)
         report = {"round": "probe", "doc_unchanged": True, "test_count": count,
                   "out_of_scope": [], "harness_modified": False, "checks": checks}
         ok = all(c["passed"] for c in checks)
@@ -672,7 +982,9 @@ def cmd_verify(args) -> None:
         if state.get("freeze_commit"):
             diff = git("diff", "--quiet", state["freeze_commit"], "--", state["design_doc"], check=False)
             unchanged = diff.returncode == 0
-        checks, count = run_plan(plan, root, state.get("mode") or "build", state)
+        round_label = state["round"]
+        checks, count = logged_run_plan(plan, root, state.get("mode") or "build", state,
+                                        round_label)
         report = {
             "round": state["round"],
             "mode": state.get("mode") or "build",
@@ -684,9 +996,8 @@ def cmd_verify(args) -> None:
         }
         ok = (unchanged and not report["out_of_scope"] and not report["harness_modified"]
               and all(c["passed"] for c in checks if c.get("counted", True)))
-    out = Path(args.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(report, indent=2) + "\n")
+    atomic_write(Path(args.out), json.dumps(report, indent=2) + "\n")
+    log_verify_finished(round_label, ok)
     emit("ok" if ok else "failed")
 
 
@@ -703,12 +1014,11 @@ def cmd_baseline(args) -> None:
         raise VerkError("HEAD is not the freeze commit; the baseline must measure the base code")
     root = repo_root()
     plan = extract_plan(root / state["design_doc"])
-    checks, count = run_plan(plan, root, "baseline", state)
+    checks, count = logged_run_plan(plan, root, "baseline", state, 0)
     report = {"round": 0, "mode": "baseline", "doc_unchanged": True, "test_count": count,
               "out_of_scope": [], "harness_modified": False, "checks": checks}
-    out = Path(args.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(report, indent=2) + "\n")
+    atomic_write(Path(args.out), json.dumps(report, indent=2) + "\n")
+    log_verify_finished(0, all(c["passed"] for c in checks))
 
     by_id = {c["id"]: c for c in plan["checks"]}
     baseline = {"checks": {}, "metrics": {}}
@@ -785,6 +1095,7 @@ def finish_harness(state: dict, report: dict) -> None:
 
 def cmd_stall(args) -> None:
     state = load_state()
+    raised = None
     report = json.loads(Path(args.report).read_text())
     prints = fingerprints(report, state.get("test_count"))
     if not prints:
@@ -809,6 +1120,7 @@ def cmd_stall(args) -> None:
         if reason:
             state["stall"] = {"reason": reason, "detail": "; ".join(prints)}
             outcome = f"stall:{reason}"
+            raised = state["stall"]
         else:
             outcome = "continue"
     state["last_fingerprints"] = prints
@@ -820,25 +1132,43 @@ def cmd_stall(args) -> None:
         pass
     state["round"] += 1
     save_state(state)
+    if raised:
+        append_event(Path.cwd(), "stall_raised", f"stalled: {raised['reason']}",
+                     reason=raised["reason"], detail=raised["detail"])
     emit(outcome)
 
 
-# ---------------------------------------------------------------- stop-hook
+# ---------------------------------------------------------------- hooks
 
-def stop_decision(event: dict):
-    """The Stop hook's block reason, or None to let the turn end."""
+def find_repo_dir(cwd) -> "Path | None":
+    """The first folder at or above cwd that holds .git (a folder, or a file in
+    a worktree). No subprocess: hooks run in every session."""
+    path = Path(cwd).resolve()
+    for folder in (path, *path.parents):
+        if (folder / ".git").exists():
+            return folder
+    return None
+
+
+def resolve_run(event: dict):
+    """(run_dir, state) for the verk run this hook event belongs to, or None."""
     session = event.get("session_id")
-    cwd = event.get("cwd") or os.getcwd()
-    proc = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd,
-                          capture_output=True, text=True)
-    if proc.returncode != 0:
+    if not session:
         return None
-    path = Path(proc.stdout.strip()) / STATE_PATH
+    repo = find_repo_dir(event.get("cwd") or os.getcwd())
+    if repo is None:
+        return None
+    path = repo / STATE_PATH
     if not path.exists():
         return None
-    state = json.loads(path.read_text())
-    if not session or state.get("session_id") != session:
-        return None  # another session in the same repo: never block it
+    state = backfill(json.loads(path.read_text()))
+    if state.get("session_id") != session:
+        return None  # another session in the same repo
+    return repo, state
+
+
+def stop_decision(state: dict):
+    """The Stop hook's block reason, or None to let the turn end."""
     phase = state.get("phase")
     if phase not in UNATTENDED_PHASES or state.get("stall"):
         return None
@@ -854,11 +1184,72 @@ def stop_decision(event: dict):
 def cmd_stop_hook(args) -> None:
     # A hook must never trap a session: any problem lets the turn end.
     try:
-        reason = stop_decision(json.load(sys.stdin))
+        run = resolve_run(json.load(sys.stdin))
+        reason = stop_decision(run[1]) if run else None
     except Exception:  # noqa: BLE001
         return
     if reason:
         print(json.dumps({"decision": "block", "reason": reason}))
+        sys.stdout.flush()
+    if run:
+        try:
+            append_event(run[0], "turn_end", "turn ended", blocked=bool(reason))
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def text_or_none(value):
+    return value if isinstance(value, str) else None
+
+
+def hook_event(event: dict) -> None:
+    name = event.get("hook_event_name")
+    if name == "PreToolUse":
+        if event.get("tool_name") not in ("Agent", "Task"):
+            return
+        run = resolve_run(event)
+        if not run:
+            return
+        tool_input = event.get("tool_input")
+        tool_input = tool_input if isinstance(tool_input, dict) else {}
+        agent_type = text_or_none(tool_input.get("subagent_type"))
+        description = text_or_none(tool_input.get("description"))
+        summary = f"{agent_type or 'agent'} started"
+        if description:
+            summary += f": {description}"
+        append_event(run[0], "agent_started", summary, source="hook",
+                     agent_type=agent_type, parent_type=text_or_none(event.get("agent_type")),
+                     description=description, prompt=text_or_none(tool_input.get("prompt")))
+    elif name == "SubagentStop":
+        run = resolve_run(event)
+        if not run:
+            return
+        agent_type = text_or_none(event.get("agent_type"))
+        append_event(run[0], "agent_finished", f"{agent_type or 'agent'} finished",
+                     source="hook", agent_type=agent_type,
+                     agent_id=text_or_none(event.get("agent_id")),
+                     answer=text_or_none(event.get("last_assistant_message")))
+
+
+def cmd_hook(args) -> None:
+    """PreToolUse(Agent|Task) and SubagentStop: log to the run's event log.
+    Prints nothing and exits 0 on every path, so no tool call is changed."""
+    try:
+        event = json.load(sys.stdin)
+        if isinstance(event, dict):
+            hook_event(event)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# ---------------------------------------------------------------- live
+
+def cmd_live(args) -> None:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import verk_live  # noqa: E402  (only the live command needs it)
+    code = verk_live.main(args)
+    if code:
+        raise SystemExit(code)
 
 
 # ---------------------------------------------------------------- main
@@ -897,6 +1288,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = ssub.add_parser("set-stall")
     s.add_argument("reason")
     s.add_argument("detail", nargs="?", default="")
+    s = ssub.add_parser("set-pr")
+    s.add_argument("url")
     s = ssub.add_parser("answer-stall")
     s.add_argument("choice", choices=("hint", "more", "retry", "stop"))
     s.add_argument("text", nargs="?")
@@ -922,6 +1315,15 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("stall", help="update counters from a verify report")
     p.add_argument("report")
     p.set_defaults(func=cmd_stall)
+
+    p = sub.add_parser("hook", help="agent hooks: log subagent starts and finishes")
+    p.set_defaults(func=cmd_hook)
+
+    p = sub.add_parser("live", help="start or stop the live view server")
+    p.add_argument("action", nargs="?", choices=("stop",), default=None)
+    p.add_argument("--port", type=int, default=7319)
+    p.add_argument("--foreground", action="store_true", help="serve in this process")
+    p.set_defaults(func=cmd_live)
     return parser
 
 

@@ -1,5 +1,5 @@
 {
-  "description": "Keeps an unattended verk run from ending its turn before the PR or a stall question.",
+  "description": "Keeps an unattended verk run from ending its turn before the PR or a stall question, and logs subagent starts and finishes for the live view.",
   "hooks": {
     "Stop": [
       {
@@ -8,6 +8,29 @@
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}\"/scripts/verk.py stop-hook",
             "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Agent|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}\"/scripts/verk.py hook",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}\"/scripts/verk.py hook",
+            "timeout": 5
           }
         ]
       }
