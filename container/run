@@ -1,0 +1,70 @@
+#!/bin/bash
+# Runs verk in an isolated container. See the README section "Running in a
+# container".
+#
+#   container/run build                 build the image from this checkout
+#   container/run start <owner/repo>    create a container, clone the repo, attach
+#   container/run attach <owner/repo>   reattach (re-applies the firewall)
+#   container/run rm <owner/repo>       delete the container
+#
+# start needs two variables in your shell:
+#   GH_TOKEN                 a fine-grained token for <owner/repo> only
+#   CLAUDE_CODE_OAUTH_TOKEN  from `claude setup-token`
+set -euo pipefail
+
+IMAGE=verk
+root=$(cd "$(dirname "$0")/.." && pwd)
+
+usage() { sed -n '5,13p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+
+name_for() {
+  [[ "$1" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "run: expected owner/repo, got '$1'" >&2; exit 2; }
+  echo "verk-${1//\//-}"
+}
+
+attach() {
+  local repo=$1 name
+  name=$(name_for "$repo")
+  docker start "$name" >/dev/null
+  docker exec -u root "$name" init-firewall
+  docker exec -it -w "/home/node/work/${repo#*/}" "$name" \
+    tmux new-session -A -s verk \
+    "claude --plugin-dir /opt/verk --permission-mode bypassPermissions"
+}
+
+case "${1:-}" in
+  build)
+    docker build -t "$IMAGE" -f "$root/container/Dockerfile" "$root"
+    ;;
+  start)
+    [ $# -eq 2 ] || usage
+    repo=$2
+    name=$(name_for "$repo")
+    : "${GH_TOKEN:?set GH_TOKEN to a fine-grained token for $repo}"
+    : "${CLAUDE_CODE_OAUTH_TOKEN:?set CLAUDE_CODE_OAUTH_TOKEN (run: claude setup-token)}"
+    GIT_AUTHOR_NAME=${GIT_AUTHOR_NAME:-$(git config user.name)}
+    GIT_AUTHOR_EMAIL=${GIT_AUTHOR_EMAIL:-$(git config user.email)}
+    export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL
+    export GIT_COMMITTER_NAME=$GIT_AUTHOR_NAME GIT_COMMITTER_EMAIL=$GIT_AUTHOR_EMAIL
+    # -e NAME (without =value) copies the value from this shell, so the
+    # tokens don't appear in the process list.
+    docker run -d --name "$name" --cap-add NET_ADMIN --cap-add NET_RAW \
+      -e GH_TOKEN -e CLAUDE_CODE_OAUTH_TOKEN -e VERK_ALLOW_DOMAINS \
+      -e GIT_AUTHOR_NAME -e GIT_AUTHOR_EMAIL -e GIT_COMMITTER_NAME -e GIT_COMMITTER_EMAIL \
+      "$IMAGE" >/dev/null
+    docker exec -u root "$name" init-firewall
+    docker exec "$name" bash -c "gh auth setup-git && gh repo clone '$repo' '${repo#*/}'"
+    attach "$repo"
+    ;;
+  attach)
+    [ $# -eq 2 ] || usage
+    attach "$2"
+    ;;
+  rm)
+    [ $# -eq 2 ] || usage
+    docker rm -f "$(name_for "$2")" >/dev/null
+    ;;
+  *)
+    usage
+    ;;
+esac

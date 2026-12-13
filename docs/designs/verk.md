@@ -3,6 +3,7 @@
 *   **Author:** u840903
 *   **Status:** Proposed
 *   **Date:** 2026-12-09
+*   **Revised:** 2026-12-13, support for existing repositories (v0.2.0)
 
 --------------------------------------------------------------------------------
 
@@ -12,7 +13,15 @@ verk is a Claude Code plugin with one skill, `/verk`. It takes a feature idea
 to an open pull request whose tests and Verification Plan checks pass. The
 user is involved at the start, and again only if the run stalls.
 
-The user runs `/verk <prompt>` inside an existing git repository, using the
+verk works in an empty repository and in an existing codebase. In an
+existing codebase it first maps the code and runs the repo's own build and
+test commands while the user is still present. It measures a baseline before
+it writes code, and it only opens a PR when nothing that worked on the base
+branch is broken. When the goal is a measured target, such as a performance
+budget, and verk can't reach it, it opens a draft PR that reports the
+measurements instead of a PR that claims success.
+
+The user runs `/verk <prompt>` inside a git repository, using the
 same prompt they would give `egm-brainstorm`. verk runs EGM's brainstorm
 step, and the user answers its questions. After the user confirms the
 brainstorm brief, verk asks nothing more. It writes a design document, has
@@ -44,6 +53,21 @@ human, implementing, verifying and opening the PR.
     `skills/conventions/`: a `SKILL.md` plus one file per language.
 *   A **fingerprint** identifies one failing check: its id, its exit code and
     its first error line, with run-specific details removed.
+*   The **repo kind** is `empty` (only the files listed in Phase 0 check 3) or
+    `existing` (anything else).
+*   The **baseline** is what the Verification Plan's checks report on the
+    base branch's code, before verk changes it: which existing checks pass,
+    which tests already fail, and the starting value of each metric.
+*   A **metric check** runs a command several times, reads a number from its
+    output, and passes when the median meets a target.
+*   A **manual check** describes a check that needs a person or hardware verk
+    can't drive, such as a 120 Hz display. verk never runs it. The PR lists it
+    for the user to do.
+*   The **decisions file** is `docs/designs/<slug>.decisions.md`. It logs
+    every choice verk made without the user. (v0.1.0 wrote it to
+    `DECISIONS.md` at the repo root.)
+*   The **scope** is the list of paths a run may change. In a monorepo it
+    keeps a run inside one package.
 
 ## The Problem
 
@@ -72,7 +96,7 @@ the PR rather than in real time.
 *   **Code checked by a script.** A run ends with a PR whose Verification Plan
     checks pass when run by `verk.py verify`, a script, not by the agent that
     wrote the code.
-*   **Every autonomous decision is visible.** The PR includes `DECISIONS.md`.
+*   **Every autonomous decision is visible.** The PR includes the decisions file.
     Each entry names the gate, the options, the choice, and its source.
 *   **Runs can be resumed.** Progress is saved to a state file, so a run
     interrupted by a closed session or a stall can continue in a new session.
@@ -80,11 +104,25 @@ the PR rather than in real time.
     isn't converging. The user can raise it by 5 when asked at a stall.
 *   **Reuse, not copies.** verk uses EGM's installed skills, agents, templates
     and standards. Its one EGM-derived file is a short gate table.
+*   **Existing code keeps working.** In an existing repo, a check that passed
+    on the base branch must pass in the PR. A test that already failed on the
+    base branch doesn't block the run, and a new failure does. The number of
+    tests that run never drops.
+*   **Honest outcomes.** A PR never claims more than the checks showed. Checks
+    verk couldn't run are listed as manual. A missed measured target ends in a
+    draft PR with the numbers, not a stall the user must answer.
 
 ## Non-Goals
 
-*   **Existing codebases.** v1 supports only empty or near-empty repositories,
-    as defined in Phase 0.
+*   **Fixing the base branch.** Tests that already fail on the base branch are
+    recorded and reported, not fixed.
+*   **Hardware and human checks.** verk doesn't drive real displays, GPUs
+    needing a headed browser, devices or people. Such checks are manual checks
+    in the PR.
+*   **Repos that need the user's machine to build.** A dependency outside the
+    repo (for example `file:../other-checkout`) works on the host and fails in
+    the container. verk finds this at preflight and reports it. It doesn't
+    work around it.
 *   **Drift checking.** `egm-drift-report` is not part of v1's definition of
     done.
 *   **Merging or deploying.** verk opens the PR and stops.
@@ -95,9 +133,9 @@ the PR rather than in real time.
     judgment calls.
 *   **Changing or forking EGM.** verk doesn't edit EGM's files or ship
     modified copies of its skills.
-*   **Bypassing permission checks.** verk never uses
-    `--dangerously-skip-permissions`. It requires auto mode and checks for it
-    at preflight.
+*   **Bypassing permission checks on the host.** On the user's machine verk
+    requires auto mode and checks for it at preflight. It runs in bypass mode
+    only inside its own container (see "Running in a container").
 *   **Other deferred items:** several features per run, configurable stall
     thresholds, notifications outside the session, and Claude Cowork support.
 
@@ -110,14 +148,14 @@ None. Testing verk end to end is settled as a manual checklist
 
 ### CUJ 1: Idea to PR in an empty repo
 
-*   **Given**: A GitHub repo cloned locally that is empty or near-empty (see
+*   **Given**: A GitHub repo cloned locally that is empty (see
     Phase 0). EGM is installed and enabled. The session is in auto mode. `gh` is
     logged in.
 *   **When**: The user runs `/verk a CLI that converts CSV files to JSON`,
     passes preflight, answers brainstorm's questions, confirms the brief, and
     walks away.
 *   **Then**: When the user comes back there is an open PR from a `verk/<slug>`
-    branch. It contains the design doc, `DECISIONS.md`, the code and the tests.
+    branch. It contains the design doc, the decisions file, the code and the tests.
     The PR description starts with a short summary, then the decisions to
     review, then a table of passing checks. The session's last message links
     the PR.
@@ -145,6 +183,48 @@ None. Testing verk end to end is settled as a manual checklist
     version differs from the one the gate table was written for, verk asks
     whether to proceed instead of stopping.
 
+### CUJ 4: A change in an existing codebase
+
+*   **Given**: A clone of a monorepo of WebGL art pieces with no tests. Its
+    `CLAUDE.md` says to work only inside the named piece. `npm run build`
+    builds it. The other preflight conditions of CUJ 1 hold.
+*   **When**: The user runs `/verk make piece 001-maze rebuild without a
+    visible stall when settings change`.
+*   **Then**:
+    - Before brainstorm, verk maps the code into `.verk/codebase.md` and runs
+      the build and test commands it found on the base branch. It shows the
+      result in one line, for example "base branch: `npm run build` passes;
+      no tests found".
+    - Brainstorm runs with the map as context. The user sets the scope to
+      `creations/001-maze/`.
+    - The design's Verification Plan has the build as a baseline check, new
+      tests, a metric check for the longest frame after a rebuild, and a
+      manual check for frame pacing on the user's 120 Hz display.
+    - verk measures the metric on the base code before optimizing it. The PR
+      shows the baseline and final values, confirms that nothing outside
+      `creations/001-maze/` changed, and lists the manual check as a task for
+      the user.
+
+### CUJ 5: A measured target that isn't reached
+
+*   **Given**: A run in an existing repo whose only failing checks are metric
+    checks, and the same misses have come back 3 rounds in a row (or the
+    round cap is reached).
+*   **When**: verk detects this.
+*   **Then**: verk doesn't ask a question. It opens a **draft** PR titled
+    "Evaluation: <design title>", with a table of the baseline and each
+    round's median for every metric, and the code from the last round. The
+    user decides whether the change is worth keeping. Closing the draft PR
+    is how they reject it.
+
+### CUJ 6: The base branch doesn't build where verk runs
+
+*   **Given**: An existing repo whose `npm install` needs a sibling checkout,
+    run in verk's container.
+*   **When**: Preflight runs the repo's own commands on the base branch.
+*   **Then**: verk shows the failing command and its first error line, and asks
+    "Proceed anyway" or "Stop", while the user is still present.
+
 ## Technical Plan (Architecture)
 
 ### Decisions made while drafting
@@ -157,6 +237,15 @@ None. Testing verk end to end is settled as a manual checklist
 | Stall | Defined once, in "Stalls and resume". |
 | Permissions | Auto mode is required. A refused command leads to a stall. |
 | Verification | A script (`verk.py verify`) runs the design doc's checks. |
+| Existing repos | Allowed. The repo kind (`empty` or `existing`) is detected at preflight and stored in state. |
+| Understanding existing code | A read-only scan writes `.verk/codebase.md` before brainstorm. Every EGM step gets it as context. EGM's code-reading reviewers check the design against the code itself. |
+| Existing tests | Baseline, no new failures (owner decision). Checks marked `baseline` run on the base code first; only new failures block the run. |
+| Measured targets | Metric checks take the median of several runs. A target is absolute, or relative to the baseline value. |
+| Measuring before optimizing | A plan may name a measurement harness. verk builds it first, takes the baseline with it, then optimizes. |
+| Missed target | A draft "Evaluation" PR with the numbers, not a stall question. |
+| Checks verk can't run | Written as manual checks and listed in the PR as tasks for the user. |
+| Monorepos | An optional `scope` path list in the Verification Plan. A change outside it fails the round. |
+| Decisions file location | Moved from `DECISIONS.md` at the root to `docs/designs/<slug>.decisions.md`, so two verk PRs in one repo don't collide. |
 
 ### Phases
 
@@ -182,32 +271,36 @@ A run goes through seven phases. Only the first two are attended.
 
 | Phase | `phase` value | Runs in | Writes | Ends when |
 | :--- | :--- | :--- | :--- | :--- |
-| 0 Preflight | `preflight` | main thread, attended | branch, `.verk/state.json` | all checks pass, or verk stops |
+| 0 Preflight | `preflight` | main thread, attended; a scan subagent in existing repos | branch, `.verk/state.json`; in existing repos `.verk/codebase.md` and `.verk/probe/verify.json` | all checks pass, or verk stops |
 | 1 Brainstorm | `brainstorm` | main thread, attended | `.verk/egm/concepts_brief.md` | the user confirms alignment in egm-brainstorm Step 4.1 |
-| 2 Draft | `draft` | main thread | `docs/designs/<slug>.md`, `DECISIONS.md` | design doc saved |
-| 3 Review+Resolve | `review` | main thread + EGM reviewer agents | reports in `.verk/egm/`, fixed design doc, `DECISIONS.md` | one resolve pass done |
-| 4 Freeze | `freeze` | main thread | one commit, `freeze_commit` in state | design doc and decisions committed |
-| 5 Implement loop | `implement` | implementer subagent + `verk.py verify` | code, tests, `DECISIONS.md`, commits, `.verk/rounds/<n>/` | verify passes, or stall |
-| 6 Pull request | `pr` | main thread | pushed branch, PR | PR opened, then `done` |
+| 2 Draft | `draft` | main thread | `docs/designs/<slug>.md`, the decisions file | design doc saved |
+| 3 Review+Resolve | `review` | main thread + EGM reviewer agents | reports in `.verk/egm/`, fixed design doc, the decisions file | one resolve pass done |
+| 4 Freeze | `freeze` | main thread + `verk.py verify` | one commit, `freeze_commit` in state; in existing repos the baseline in `.verk/rounds/0/` | design doc and decisions committed, baseline recorded |
+| 5 Implement loop | `implement` | implementer subagent + `verk.py verify` | code, tests, the decisions file, commits, `.verk/rounds/<n>/` | verify passes, a metric-only stall (`target`), or another stall |
+| 6 Pull request | `pr` | main thread | pushed branch, PR (a draft PR after `target`) | PR opened, then `done` |
 
 ### Phase 0: Preflight
 
 Preflight runs while the user is present. It checks, in order:
 
-1.  **Auto mode is active.** The model looks for Claude Code's auto-mode notice
-    in its own context, since a skill can't query the permission mode. If the
-    notice is absent, verk stops and asks the user to turn on auto mode.
+1.  **Permissions.** Either `VERK_CONTAINER=1` is set, which only verk's
+    container does, or auto mode is active. For auto mode, the model looks for
+    Claude Code's auto-mode notice in its own context, since a skill can't
+    query the permission mode. If neither holds, verk stops and asks the user
+    to turn on auto mode or use the container.
 2.  **The repo is ready.**
     - The working directory is a git repo with a clean working tree.
     - `origin` is a GitHub remote: `gh repo view` succeeds.
     - `gh auth status` succeeds.
-3.  **The repo is empty or near-empty.** Every tracked file must match the
-    allowlist:
+3.  **The repo kind.** The repo is `empty` if every tracked file matches the
+    allowlist below, and `existing` otherwise:
     - root-level `README*`, `LICENSE*`, `.gitignore`, `.gitattributes` and
       `.editorconfig`;
     - anything under `.github/`.
 
-    This is the only definition of "near-empty" in this document.
+    This is the only definition of "empty" in this document. Both kinds
+    continue. The kind is stored in state and decides the existing-repo steps
+    below and the extra Verification Plan rules.
 4.  **EGM is available.**
     - EGM is in the registry, and the `egm:egm-zoom-out` agent type is
       available in the session (which shows the plugin is enabled).
@@ -224,9 +317,56 @@ verk then computes the slug from the user's prompt and picks the base branch:
   empty initial commit on `main`. Declining stops verk.
 - Otherwise it reads the default branch from GitHub.
 
-It creates the branch `verk/<slug>`. It adds `.verk/` to `.git/info/exclude`
-(only if the line isn't there already), so working files never reach the PR
-and `.gitignore` isn't touched. Finally it initializes `.verk/state.json`.
+It creates the branch `verk/<slug>` from the base branch, whatever was
+checked out before, including a detached HEAD. It adds `.verk/` to
+`.git/info/exclude` (only if the line isn't there already), so working files
+never reach the PR and `.gitignore` isn't touched. Finally it initializes
+`.verk/state.json`.
+
+#### Existing repos: scan and probe
+
+In an `existing` repo, two more steps run before brainstorm, while the user
+is still present.
+
+**Scan.** One read-only subagent (Claude Code's `Explore` type) reads the
+repo and reports back. The main thread writes the report to
+`.verk/codebase.md`. It has these sections:
+- **Stack and layout:** languages, frameworks, packages, the main entry
+  points, and, in a monorepo, its units (for example `creations/<name>/`).
+- **Repo instructions:** every rule from the repo's own instruction files
+  (`CLAUDE.md`, `AGENTS.md`, `CONTRIBUTING.md`, nested `CLAUDE.md` files),
+  quoted with file and line.
+- **Commands:** how to install, build, test, lint and run, taken from
+  manifests, scripts and docs, never invented. Each comes with how to tell
+  that it worked.
+- **Tests:** the test runner, where the tests live, and roughly how many
+  there are. "None found" is a valid answer.
+- **Environment needs:** anything a fresh machine lacks: dependencies outside
+  the repo, services, secrets, GPUs, displays, browsers, tools such as
+  `ffmpeg`.
+- **Open points:** what the scan couldn't tell.
+
+The scan is input, not truth. In an attended EGM run on an existing
+codebase, reviewers that read the code corrected several of the agent's own
+claims about it. EGM's reviewers
+read the code itself and correct the design (see Phases 1 to 3).
+
+**Probe.** From the scan's Commands, the main thread writes
+`.verk/probe/plan.json`, which has the same format as a Verification Plan, with
+the install, build and test commands. It runs them with `verk.py verify --plan
+.verk/probe/plan.json .verk/probe/verify.json` and shows the result in one
+line per command. If every command passes, verk continues. If any fails, verk
+asks once:
+- **Proceed anyway**, for example when the tests already fail on the base
+  branch. The failure is recorded and later becomes part of the baseline.
+- **Stop**, when the environment is wrong, for example a dependency outside
+  the repo in the container. verk names the failing command and its first
+  error line, and leaves the branch and state in place so `/verk resume` can
+  start brainstorm after the user fixes it.
+
+The probe runs before brainstorm because the user is still there. A broken
+environment found after the user has left would end the run with nobody to
+fix it.
 
 ### Phases 1 to 3: running EGM's skills
 
@@ -249,15 +389,32 @@ synthesizer only sees it if its task names it. So verk does three things:
   brief after Phase 1 is reported to the user, who is still present. A
   missing file after Phase 2 or 3 stalls the run with `egm:<phase>`.
 
+**Codebase context.** In an `existing` repo, verk adds the line `Codebase
+summary: .verk/codebase.md (read it; verify claims against the code)` when it
+starts each EGM skill, names the file in every reviewer and synthesizer task,
+and passes it as egm-review's `GoldfishContext` instead of "no additional
+context". Reviewers still read the code, so they can correct the summary.
+
 **Phase 1 (Brainstorm)** runs as EGM wrote it, with the user's prompt. The
 user answers all its questions, including the readiness gate and the
-alignment check in Step 4.1. verk doesn't show the Step 4 hand-off gate. It
+alignment check in Step 4.1. In an `existing` repo, verk also makes sure
+brainstorm settles three things with the user before the alignment check,
+and asks them itself if brainstorm didn't:
+- the **scope**: the paths the run may change, or "the whole repo";
+- the **measured target**, if the goal is one (for example performance): the
+  metric, how to measure it, and whether the target is absolute or an
+  improvement over the baseline;
+- what to do with a feature that can't reach its target, if that's a
+  possibility (for example "remove it").
+
+These answers go into the brief, so later gates answer from it with source
+`brief`. verk doesn't show the Step 4 hand-off gate. It
 takes "Proceed to egm-draft (Initialize formal design document)" and
 continues to Phase 2 in the same turn, without telling the user to run
 anything. That is the last time the user is involved in a normal run.
 
 **Phases 2 and 3** follow `egm-draft`, then `egm-review` with
-`Step: uninterrupted` and "no additional context", then `egm-resolve` on the
+`Step: uninterrupted` and the context above, then `egm-resolve` on the
 Blockers and Majors from the consolidated report.
 
 #### The autonomy rule
@@ -289,15 +446,20 @@ before each EGM gate, so a compaction in the middle of a phase doesn't drop it.
     "proceed to the next step") are approved.
 3.  **Every other choice** is answered from, in order:
     - a decision recorded in the brainstorm brief;
+    - a rule in the repo's own instruction files, as quoted in
+      `.verk/codebase.md`, or a pattern the existing code follows
+      consistently;
     - a rule in bruk's conventions files;
     - verk's own judgment.
 
     The brief comes first because it holds the user's specific decision for
-    this feature, while a convention is a general rule.
-4.  **Answers from step 3 are written to `DECISIONS.md`** before continuing:
+    this feature. The repo comes before bruk because a codebase's own rules
+    and patterns are what its maintainers expect, while bruk's conventions are
+    the user's defaults for new code.
+4.  **Answers from step 3 are written to the decisions file** before continuing:
     the skill, the gate, the options, the choice, and its source (`brief`,
-    `convention`, `judgment`, or `judgment (unlisted gate)` for a gate the
-    table doesn't name). Fixed answers and approvals aren't logged, because
+    `repo`, `convention`, `judgment`, or `judgment (unlisted gate)` for a gate
+    the table doesn't name). Fixed answers and approvals aren't logged, because
     they're the same every run.
 
 The gate table has these rows and no others:
@@ -329,6 +491,26 @@ example `cd cli && ./run.sh sample.csv | grep -q '"name"'`. A check whose
 ran. At least one `tests` check is required, and at least one check must run
 the program the way a user would.
 
+The plan has four more optional parts. Each is described in full in
+`references/verification.md`:
+- `"baseline": true` on a check marks existing behavior that must keep
+  working. A baseline check can add a `fail_regex` with one group that
+  captures the id of each failing test, so verk can tell old failures from
+  new ones.
+- `"metric"` on a check makes it a metric check: `regex` (one group, a
+  number), `goal` (`lower` or `higher`), `runs` (default 3), and either
+  `target` (an absolute value) or `improve_pct` (a percentage better than the
+  baseline median).
+- A check with `"manual"` (a description of what to do and what to expect)
+  instead of `command` is a manual check.
+- Top-level `"scope"` (a list of path prefixes) and `"harness"` (a list of
+  paths that only measure, built before anything else).
+
+In an `existing` repo, the plan must have at least one `baseline` check that
+covers the repo's own build or tests, taken from the probe. In an `empty`
+repo, `baseline`, `improve_pct` and `harness` are refused, since there is no
+base code to measure.
+
 After egm-review, verk checks every stage report for a reviewer that didn't
 run. EGM records this in one of two forms and carries on:
 - a non-empty `Failed Reviewers` section, written when reviewers are
@@ -345,12 +527,31 @@ stalls with `egm:draft`.
 
 ### Phase 4: Freeze
 
-verk stages the design doc, `DECISIONS.md` and any design index file
+verk stages the design doc, the decisions file and any design index file
 egm-draft edited, by explicit path. It commits them as
 `docs: design for <slug>`, and records the commit as `freeze_commit` in state.
 From here on the design doc is read-only. `verk.py verify` fails a round with
 the fingerprint `design-doc-modified` if `git diff --quiet <freeze_commit> --
 <doc>` reports changes.
+
+**Baseline (existing repos).** The freeze commit adds only docs to the base
+branch's code, so checks run at the freeze commit measure the base code.
+verk runs `verk.py baseline`, which runs the plan as round 0 and writes
+`.verk/rounds/0/verify.json`. It records in state:
+- for each `baseline` check, whether it passed, and, if it failed and has a
+  `fail_regex`, the set of test ids that failed;
+- the test count, so the "tests dropped" guard protects existing tests from
+  round 1;
+- each metric's median, if its command already works on the base code.
+
+Non-baseline checks are expected to fail at round 0, so their results are
+kept for the PR but don't count. The baseline stalls the run in only one case:
+an `improve_pct` metric gets no value at round 0 and the plan has no
+`harness`, so the target can never be computed. `verk.py baseline` then exits
+with an error, which stalls the run as `script:baseline`. A
+baseline check that fails without a `fail_regex` is recorded as **known
+failing**: it can't block the run, because verk can't tell new failures in it
+from old ones. The PR lists it at the top.
 
 ### Phase 5: Implement loop
 
@@ -364,15 +565,59 @@ main thread's context. The implementer gets:
 
 It implements the Detailed Implementation Plan, or fixes the reported
 failures. It writes tests and runs the checks itself. It appends any choice
-the doc doesn't cover to `DECISIONS.md`, and commits by explicit path. It
+the doc doesn't cover to the decisions file, and commits by explicit path. It
 may not edit the design doc, or delete, skip or weaken tests. Its last line
 lists any commands auto mode refused.
+
+In an `existing` repo it also gets `.verk/codebase.md`, follows the repo's
+instruction files over bruk's conventions, and changes only paths inside the
+plan's `scope`.
 
 The main thread then runs `verk.py verify`, which runs every check and writes
 `.verk/rounds/<n>/verify.json`. Then it runs `verk.py stall`, which turns
 failures into fingerprints, updates `state.json`, and prints `pass`,
 `continue` or `stall:<reason>`. Counting and pass/fail are done in code, so
 they survive compaction and give the same result on the same input.
+
+**How `verify` judges a check:**
+
+| Kind | Passes when |
+| :--- | :--- |
+| Plain check | Its command exits 0. |
+| `baseline` check | It exits 0. Or it failed at round 0 and either has no `fail_regex` (known failing) or every test id its `fail_regex` captures now also failed at round 0. |
+| Metric check | Every run exits 0, every run's output matches `regex`, and the median of the matched numbers meets `target`, or beats the baseline median by `improve_pct`. |
+| Manual check | Never run, never fails. Listed in the PR. |
+
+Three more fingerprints apply to the whole round:
+- `out-of-scope` if `git diff --name-only <freeze_commit> HEAD` lists a path
+  outside `scope`. The decisions file is always in scope.
+- `harness-modified` if a harness file changed after the baseline was taken
+  with it, since the numbers would no longer compare.
+- `metric-miss:<id>` for a metric check whose commands work but whose median
+  misses the target. Its fingerprint doesn't include the value, so a metric
+  stuck near the target counts as a repeat.
+
+**Measurement harness.** When the goal is a measured target, the tool that
+measures often doesn't exist yet. A plan can list the harness files in
+`harness`. Then Phase 5 starts in **harness mode**:
+- the implementer builds only the harness files in round 1, and changes
+  nothing else;
+- `verk.py verify` in harness mode requires only that every metric command
+  produces a value and every baseline check still passes by the rules above.
+  Any path outside `harness` is `out-of-scope`;
+- when it passes, `verk.py stall` stores each metric's median as its baseline
+  and switches state to build mode. The next round implements the rest of the
+  plan.
+
+This keeps "measure first, then optimize": every optimization is compared
+with a number taken on the unoptimized code by the same harness. If the
+harness can't be built, the usual `repeat` and `cap` stalls apply.
+
+**Missed targets.** When a round would stall with `repeat` or `cap` and every
+fingerprint is a `metric-miss`, `verk.py stall` prints `stall:target`
+instead. `target` is an outcome, not a question: verk goes straight to Phase
+6 and opens a draft evaluation PR (CUJ 5). Functional failures still stall
+as before, because a broken build is something to fix, not to report.
 
 ### Stalls and resume
 
@@ -386,6 +631,10 @@ This is the only definition of a stall. A run stalls when:
     didn't run, or the Verification Plan is still invalid after one fix;
 *   the implementer leaves uncommitted changes twice in one round; or
 *   a `verk.py` command exits with an error.
+
+A `repeat` or `cap` stall in which every failing fingerprint is a
+`metric-miss` is reported as `target` instead. It isn't a stall: it ends the
+run with a draft PR (see Phase 5).
 
 verk records the stall in state and asks one question. The choices depend on
 the reason:
@@ -410,8 +659,12 @@ and the `gh` parts of check 2 (not the clean-tree part). If it's still in
 Phases 1–3, it also re-runs check 4. It cleans up by phase before anything
 else checks the tree:
 
+*   **Phase 0, existing repo.** A run stopped at the probe re-runs the scan
+    and the probe, so a fixed environment is checked again before brainstorm.
+*   **Phase 4, existing repo.** If `.verk/rounds/0/verify.json` is missing,
+    verk runs the baseline again at the freeze commit.
 *   **Phases 1 to 3.** verk discards the uncommitted design doc,
-    `DECISIONS.md` and any index edit, after the user confirms, so a clean
+    the decisions file and any index edit, after the user confirms, so a clean
     tree is restored. Then it restarts Phase 2 from
     `.verk/egm/concepts_brief.md`. A run interrupted during Phase 1 restarts
     brainstorm.
@@ -426,20 +679,39 @@ used. An EGM update during a stall doesn't block resume.
 ### Phase 6: Pull request
 
 verk pushes the branch and opens a PR against the base branch, titled with the
-design doc's H1. The body, built from `DECISIONS.md` and the last
-`verify.json`, has four parts:
+design doc's H1. The body, built from the decisions file and the last
+`verify.json`, has these parts:
 1.  A one-paragraph summary taken from the design doc's Overview.
-2.  **Decisions to review**: `judgment` entries first, then `brief` and
-    `convention` entries.
-3.  A table of checks with pass or fail. If no test count was reported, the
-    table says that the "tests dropped" guard was skipped.
-4.  Links to the design doc and `DECISIONS.md`.
+2.  **Known failing** (existing repos, only if any): baseline checks that
+    failed on the base branch and can't block the run, and test ids that
+    already failed there.
+3.  **Decisions to review**: `judgment` entries first, then `repo`,
+    `convention` and `brief` entries.
+4.  A table of checks with pass or fail. In an existing repo it has a column
+    for round 0, so the reader sees what changed. Metric checks show the
+    baseline and final medians. If no test count was reported, the table says
+    that the "tests dropped" guard was skipped.
+5.  **Manual checks** (only if any), as a task list for the user.
+6.  **Scope** (only if set): the paths, and a line confirming that nothing
+    outside them changed.
+7.  Links to the design doc and the decisions file.
+
+**After `target`,** the PR is opened with `--draft` and titled "Evaluation:
+<H1>". Part 4 becomes a table of every metric's median by round, from round 0
+(or the harness round) to the last, with the target. The summary says in one
+sentence that the target was not reached and that closing the PR rejects the
+change. The code is the last round's code, which passes every functional
+check.
 
 ### State file
 
 `.verk/state.json` holds everything a resumed run needs:
 - the phase, the slug, the branch and the base branch;
+- the repo kind;
 - EGM's root and version, and the conventions directory;
+- in an existing repo, the baseline: each baseline check's round-0 result and
+  failing test ids, and each metric's baseline median;
+- the implement mode, `harness` or `build`;
 - the design doc path and `freeze_commit`;
 - the round counters and `round_commit`;
 - the last fingerprints and the test count;
@@ -455,16 +727,48 @@ Only `scripts/verk.py` writes it.
 skills/verk/SKILL.md                   the orchestrator
 skills/verk/references/gates.md        autonomy rule and fixed-answer table
 skills/verk/references/verification.md Verification Plan check format
-skills/verk/references/decisions.md    DECISIONS.md entry format
+skills/verk/references/decisions.md    decisions file entry format
 agents/verk-implementer.md             implementer subagent
-scripts/verk.py                        locate, check-empty, slug, state, check-plan, verify, stall
+scripts/verk.py                        locate, repo-kind, slug, state, check-plan, verify, baseline, stall
 tests/                                 unit tests and a manual checklist
 docs/designs/verk.md                   this design
+container/                             optional isolated runner: Dockerfile, firewall, run script
 README.md
 ```
 
 That's one skill, one agent, one script and three short reference files. Use
 this as the baseline when judging later growth.
+
+### Running in a container
+
+verk can run in a container instead of on the host. `container/run start
+<owner/repo>` creates a container from an image built from the verk checkout,
+applies a firewall, clones the target repo inside it, and opens Claude in
+`tmux` in bypass mode. The user answers brainstorm, detaches, and reattaches
+later with `container/run attach <owner/repo>`.
+
+*   **What it isolates.** The repo is cloned inside the container, not
+    bind-mounted, so model-written code can't touch the host's files or write
+    git hooks that later run on the host. Claude runs as an unprivileged user
+    without `sudo`, so it can't change the firewall.
+*   **Network.** Outbound traffic is allowed only to GitHub's published IP
+    ranges, Anthropic, and the npm and PyPI registries, plus any domains in
+    `VERK_ALLOW_DOMAINS`. Domains are resolved when the firewall is applied,
+    which `attach` repeats.
+*   **Credentials.** The container gets only two tokens: a fine-grained GitHub
+    token for the target repo (contents and pull requests) and a Claude token
+    from `claude setup-token`. Code in the container can read both, so their
+    scope is the limit of what a leak exposes.
+*   **Why bypass mode is acceptable here.** Prompts can't hang the run and no
+    command is refused, so the `refused` stall doesn't occur. The container,
+    the firewall and the scoped token take the place of auto mode's
+    classifier.
+*   **Limits.** The image is Linux. Toolchains beyond Node and Python are
+    installed by the run, inside the allowlist, or added to the image. An
+    existing repo that needs files outside its own checkout, a GPU or a
+    display won't build or measure the same way inside the container. The
+    preflight probe shows this before the user leaves (CUJ 6), and such
+    checks belong in the plan as manual checks.
 
 ### Risks
 
@@ -481,11 +785,32 @@ this as the baseline when judging later growth.
     walking away. A prompt that appears later isn't covered.
 *   **Self-approval and weak tests.** The model writes the design, the checks
     and the tests. Tests that pass trivially are not caught. *Mitigation:*
-    none beyond visibility. `DECISIONS.md` and the checks are in the PR for
+    none beyond visibility. The decisions file and the checks are in the PR for
     review.
-*   **Model-written code runs on the user's machine.** *Mitigation:* auto mode's
-    classifier judges each command, the repo starts empty, and verk pushes only
-    its own branch.
+*   **Model-written code runs on the user's machine.** In an existing repo,
+    the repo's own scripts run too: install hooks, build steps and tests, at
+    preflight and in every round. *Mitigation:* auto mode's classifier judges
+    each command, and verk pushes only its own branch. For stronger isolation, the user runs verk in its container
+    (see "Running in a container"), where the code can't reach the host's files
+    and outbound traffic is limited to an allowlist.
+*   **The scan misdescribes the code.** A wrong summary leads to a wrong
+    design. *Mitigation:* every EGM step is told to check the summary against
+    the code, and EGM's code-reading reviewers (`egm-codebase-details` and
+    others) review the design against the repo itself.
+*   **Flaky tests on the base branch.** A test that fails at random looks like
+    a new failure in some round. *Mitigation:* failures with a `fail_regex`
+    are compared by test id, so a flaky test that also failed at round 0 is
+    tolerated. One that passed at round 0 and fails later shows up in a
+    repeated fingerprint only if it keeps failing, and the stall question
+    names it so the user can give a hint.
+*   **Noisy metrics.** Timings vary between runs and machines. *Mitigation:*
+    the median of several runs, a baseline taken by the same harness on the
+    same machine, and a fingerprint that ignores the value. A target that
+    only real hardware can show is a manual check.
+*   **A known-failing baseline check hides new breakage.** A suite that fails
+    on the base branch without a `fail_regex` gives no protection.
+    *Mitigation:* the PR lists it first, and `references/verification.md`
+    asks for a `fail_regex` for every common test runner.
 *   **bruk's conventions skill isn't shipped yet, and its name is still open**
     in bruk's plan ("`conventions`, or a Swedish word"). Until it ships, verk
     shows a notice and logs most choices as `judgment`. If bruk picks another
@@ -556,7 +881,7 @@ decisions and the Verification Plan together.
 *   **Cons**: The user has to come back mid-run, so the time to a PR depends on
     when the user is available.
 *   **Reason for Rejection**: It breaks the "one attended phase" goal.
-    `DECISIONS.md` and the frozen design doc make the choices reviewable in the
+    The decisions file and the frozen design doc make the choices reviewable in the
     PR instead. (Owner decision.)
 
 ### Alternative F: Conventions in bruk's `core.md`
@@ -608,19 +933,81 @@ The implement loop would also require egm-drift-report to pass.
 *   **Reason for Rejection**: Deferred past v1. The frozen design doc and the
     scripted checks cover "matches the docs" for v1.
 
+### Alternative K: Require the whole existing suite to pass
+
+Preflight would stop if the base branch's tests fail, and done would mean
+every test passes.
+
+*   **Pros**: Simple. No baseline bookkeeping.
+*   **Cons**: Many real repos have some failing or flaky tests. verk would
+    refuse them, or fix unrelated tests as a side effect of a feature.
+*   **Reason for Rejection**: "Baseline, no new failures" protects what works
+    without making verk fix the base branch. (Owner decision.)
+
+### Alternative L: Ignore existing tests
+
+Keep v1's definition of done: only the design's own checks.
+
+*   **Pros**: No changes to verification.
+*   **Cons**: verk could break existing behavior and still open a PR that says
+    every check passed.
+*   **Reason for Rejection**: It breaks the "existing code keeps working"
+    goal. (Owner decision.)
+
+### Alternative M: Take the baseline only at preflight
+
+The probe's results would be the baseline, so there would be no round 0.
+
+*   **Pros**: One run of the repo's commands instead of two.
+*   **Cons**: The probe uses commands the scan found, before the design picks
+    its checks. Metric checks and `fail_regex` don't exist yet.
+*   **Reason for Rejection**: The probe answers "does the environment work?"
+    while the user is present. Round 0 answers "what passes today?" with the
+    plan's exact checks. Both are needed.
+
+### Alternative N: End a missed target without a PR
+
+verk would write the evaluation to the session and to `.verk/`, and push
+nothing.
+
+*   **Pros**: Nothing to close on GitHub.
+*   **Cons**: The numbers and the code live only on the user's machine, or in
+    a container that may be deleted. A user coming back has nothing to look at
+    outside the session.
+*   **Reason for Rejection**: A draft PR keeps the measurements, the code and
+    the decisions in one reviewable place, and closing it is a one-click "not
+    worth it".
+
+### Alternative O: Let the scan write directory READMEs (EGM bootstrap)
+
+EGM's bootstrap orchestrator documents a codebase with a README per
+directory.
+
+*   **Pros**: An existing EGM tool. The READMEs help later humans too.
+*   **Cons**: It changes many files in the target repo that the PR then has to
+    carry, outside the feature's scope.
+*   **Reason for Rejection**: verk's summary lives in `.verk/` and never reaches
+    the PR. Running bootstrap is a separate decision for the repo's owner.
+
 --------------------------------------------------------------------------------
 
 ## Non-Functional Requirements
 
-*   **Security & permissions**: verk never edits permission settings or
-    bypasses them. Model-written code and check commands run under auto mode's
-    classifier. verk pushes only `verk/<slug>`, plus, with consent, one empty
-    initial commit to `main` in a repo with no commits. It never merges.
+*   **Security & permissions**: verk never edits permission settings. On the
+    host, model-written code and check commands run under auto mode's
+    classifier. In verk's container they run in bypass mode, isolated from the
+    host's files, behind an outbound allowlist, with a GitHub token scoped to
+    the one target repo. verk pushes only `verk/<slug>`, plus, with consent, one empty
+    initial commit to `main` in a repo with no commits. It never merges. In
+    an existing repo the repo's own commands run at preflight, before the user
+    leaves, so they can stop a run whose commands they don't trust.
 *   **Cost**: Phase 1 runs about 8 agents (a synthesizer and 7 reviewers).
     Phase 3 runs 10 reviewers plus up to 4 synthesizers, more if a synthesizer
     runs two instances of a reviewer. Phase 5 runs up to 10 implementers. The
     main thread runs throughout. The round cap bounds the
-    implementation cost. The manual test records the actual token use.
+    implementation cost. An existing repo adds one scan subagent, the probe,
+    round 0, and `runs` times each metric command per round. The manual test
+    records the actual token use.
 *   **Rollback**: Close the PR, delete the remote branch, then delete the local
     branch and `.verk/`. An initial commit pushed to `main` stays.
 
@@ -628,8 +1015,10 @@ The implement loop would also require egm-drift-report to pass.
 
 ### Future Improvements
 
-*   Existing codebases, with tests already failing on the base branch counted
-    as the baseline.
+*   Built-in `fail_regex` presets for common test runners (pytest, Jest,
+    Vitest, Go, Cargo), so a plan can name the runner instead of a regex.
+*   Running checks that need real hardware on a machine the user names, so
+    fewer checks have to be manual.
 *   A scoped drift check against verk's own design doc.
 *   A report-only code review before the PR, using egm-lite's diff-review
     rubric.
@@ -641,6 +1030,10 @@ The implement loop would also require egm-drift-report to pass.
 --------------------------------------------------------------------------------
 
 ## Detailed Implementation Plan
+
+Items 1 to 17 built v0.1.0 and are kept as written. Items 18 to 27 are the
+v0.2.0 changes for existing repositories. Where they differ, items 18 to 27
+win.
 
 All paths are relative to the root of the verk repo unless they say
 otherwise. EGM paths refer to EGM 0.2.0, whose skill folders use hyphens
@@ -685,7 +1078,8 @@ target repo as the working directory.
         prompt. If it's empty, ask for one.
     2.  **Phase 0, Preflight.** Run the checks from the Technical Plan in order.
         Stop at the first failure with one line naming the check and its fix.
-        - **Check 1:** look for the auto-mode notice in context.
+        - **Check 1:** pass if `printenv VERK_CONTAINER` prints `1`, or if
+          the auto-mode notice is in context.
         - **Check 2:** `git status --porcelain` is empty, `gh repo view`
           succeeds, and `gh auth status` succeeds.
         - **Check 3:** `V check-empty`.
@@ -1106,6 +1500,234 @@ target repo as the working directory.
 *   **Type / Scope**: Ignore rules.
 *   **Proposed Changes**: `__pycache__/`.
 
+#### 14. `container/Dockerfile` (Create)
+
+*   **Type / Scope**: The container image, built from the repo root.
+*   **Proposed Changes**: Based on `node:22-bookworm`. Installs git, `gh`,
+    tmux, Python, `uv`, `iptables`, `ipset`, `dig` and `jq`; Claude Code with
+    the native installer; EGM and bruk from their marketplaces. Copies the
+    checkout to `/opt/verk`, loaded with `--plugin-dir`. Runs as `node`
+    without `sudo`, with `VERK_CONTAINER=1`.
+
+#### 15. `container/init-firewall.sh` (Create)
+
+*   **Type / Scope**: The outbound allowlist, run as root.
+*   **Proposed Changes**: Flushes and rebuilds the rules on every run. Allows
+    loopback, DNS, established connections, GitHub's `web`, `api` and `git`
+    ranges from `api.github.com/meta`, and the resolved addresses of the
+    allowlisted domains plus `VERK_ALLOW_DOMAINS`. Rejects everything else,
+    and all IPv6. Fails if a non-allowlisted site is reachable or GitHub
+    isn't.
+
+#### 16. `container/run` (Create)
+
+*   **Type / Scope**: The host-side launcher.
+*   **Proposed Changes**: Subcommands `build`, `start <owner/repo>`,
+    `attach <owner/repo>` and `rm <owner/repo>`. `start` requires `GH_TOKEN`
+    and `CLAUDE_CODE_OAUTH_TOKEN` and passes them by name, adds the host's git
+    identity, adds `NET_ADMIN` and `NET_RAW`, applies the firewall, clones the
+    repo and attaches. `attach` starts the container if needed, reapplies the
+    firewall, and runs `tmux new-session -A` with
+    `claude --plugin-dir /opt/verk --permission-mode bypassPermissions`.
+
+#### 17. `.dockerignore` (Create)
+
+*   **Type / Scope**: Keeps `.git`, `.verk/` and local review files out of the
+    image.
+
+#### 18. `scripts/verk.py` (Modify)
+
+*   **Type / Scope**: New and changed subcommands. Still standard library only.
+*   **Proposed Changes**:
+    *   **`repo-kind`** replaces `check-empty`. It uses the same allowlist and
+        prints `empty` or `existing`, exiting 0 for both.
+    *   **`state init`** gains `--kind empty|existing`. State becomes
+        `version: 2` with new keys:
+        - `kind`;
+        - `decisions_file: "docs/designs/<slug>.decisions.md"`;
+        - `mode: "build"`;
+        - `baseline: null`, later `{"checks": {<id>: {"passed": bool,
+          "failed_ids": [..] | null}}, "metrics": {<id>: number | null}}`;
+        - `harness_commit: null`.
+
+        A version 1 state loads with defaults: `kind: "empty"`,
+        `decisions_file: "DECISIONS.md"`, `mode: "build"`, `baseline: null`,
+        `harness_commit: null`. A run started with v0.1.0 can still resume.
+    *   **`state set-freeze`** also sets `mode` to `harness` if the plan has a
+        non-empty `harness`, and to `build` otherwise.
+    *   **`check-plan`** adds these rules to the existing ones:
+        - each check has exactly one of `command` and `manual` (both
+          non-empty strings);
+        - a manual check has no `baseline`, `metric`, `count_regex` or
+          `fail_regex`, and its id doesn't start with `tests`;
+        - `fail_regex` appears only on baseline checks, compiles, and has one
+          group;
+        - `metric` has a `regex` with one group, `goal` of `lower` or
+          `higher`, `runs` an integer from 1 to 20 if given, and exactly one
+          of `target` (a number) or `improve_pct` (a number above 0 and below
+          100);
+        - `scope` and `harness`, if given, are non-empty lists of relative
+          paths without `..`, and `harness` needs at least one metric check;
+        - for kind `existing`: at least one check has `baseline: true`;
+        - for kind `empty`: no `baseline`, no `improve_pct`, no `harness`.
+
+        The kind comes from state, or from `--kind` when there's no state.
+    *   **`verify [--plan <file>] <out>`:**
+        - With `--plan`, it runs that JSON file's checks with no state, no
+          design doc, and plain pass rules. The probe uses this.
+        - Manual checks are written as `{"id", "manual": true}` and not run.
+        - A metric check runs its command `runs` times and records `values`,
+          `median`, `target_value` (the absolute target, or the baseline
+          median moved by `improve_pct` in the direction of `goal`) and
+          `metric_miss` (commands worked, target missed).
+        - `passed` follows the table in Phase 5. A baseline check's result
+          also records `failed_ids` and `new_failed_ids`.
+        - The report gains `out_of_scope`: paths from `git diff --name-only
+          <freeze_commit> HEAD` outside `scope` (or outside `harness` in
+          harness mode), ignoring the decisions file.
+        - It gains `harness_modified`: true if `harness_commit` is set and
+          `git diff --quiet <harness_commit> HEAD -- <harness paths>` reports
+          changes. A harness changed after the baseline was taken would make
+          the comparison meaningless.
+        - In harness mode, checks that are neither baseline nor metric are
+          recorded with `counted: false`, and a metric check passes when its
+          command produces a value at all.
+    *   **`baseline`** (new):
+        - prints `skipped` in an `empty` repo;
+        - requires `HEAD == freeze_commit`;
+        - runs `verify` to `.verk/rounds/0/verify.json`;
+        - stores `baseline.checks`, `baseline.metrics` and `test_count` in
+          state;
+        - exits 1 naming the check if an `improve_pct` metric has no value and
+          the plan has no `harness`.
+    *   **`stall`** changes:
+        - new fingerprints `out-of-scope`, `harness-modified` and
+          `metric-miss:<id>`; checks with `counted: false` are skipped;
+        - if the outcome would be `repeat` or `cap` and every fingerprint
+          starts with `metric-miss:`, it sets `stall = {reason: "target"}` and
+          prints `stall:target`;
+        - in harness mode, a round with no fingerprints stores each metric's
+          median in `baseline.metrics`, sets `harness_commit` to HEAD and
+          `mode` to `build`, resets `repeat_count`, and prints `continue`, not
+          `pass`.
+
+#### 19. `skills/verk/SKILL.md` (Modify)
+
+*   **Type / Scope**: The orchestrator. The description drops "on an empty
+    repo".
+*   **Proposed Changes**:
+    - **Check 3** becomes `V repo-kind`, passed to `state init --kind`.
+    - **After `state init`, in an `existing` repo:** spawn the `Explore`
+      subagent with the scan brief from "Existing repos: scan and probe",
+      write its report to `.verk/codebase.md`, write `.verk/probe/plan.json`,
+      run `V verify --plan .verk/probe/plan.json .verk/probe/verify.json`,
+      show one line per command, and on any failure ask "Proceed anyway" or
+      "Stop".
+    - **Starting EGM skills (step 3):** in an `existing` repo, add the
+      `Codebase summary:` line and name `.verk/codebase.md` in every reviewer
+      and synthesizer task.
+    - **Brainstorm (step 4):** in an `existing` repo, make sure the brief
+      settles scope, any measured target and what to do if it's missed,
+      asking the user directly if brainstorm didn't.
+    - **Draft (step 6):** create the decisions file at `decisions_file` from
+      state. Tell egm-draft about the baseline, metric, manual, scope and
+      harness rules in `references/verification.md`, and the probe's
+      commands, which become baseline checks.
+    - **Review (step 7):** `GoldfishContext` is `.verk/codebase.md` in an
+      `existing` repo.
+    - **Freeze (step 8):** stage the decisions file by its path. After
+      `set-freeze`, run `V baseline`. On an error, stall with
+      `script:baseline`.
+    - **Implement (step 9):** pass the implementer the mode, the scope,
+      `.verk/codebase.md` and the decisions file path. On `stall:target`, go
+      to step 11 with the draft flag.
+    - **PR (step 11):** build the body with the parts in "Phase 6". With the
+      draft flag, add `--draft` and the "Evaluation:" title.
+    - **Resume (step 12):** add the Phase 0 and Phase 4 cases from "Stalls
+      and resume".
+
+#### 20. `agents/verk-implementer.md` (Modify)
+
+*   **Proposed Changes**:
+    - New inputs: mode, scope, `.verk/codebase.md`, the decisions file path.
+    - In harness mode, build only the paths in `harness`, so that each metric
+      command prints its value. Change nothing else.
+    - In build mode, never edit harness files or a metric's inputs to improve
+      a number. Improve the code being measured.
+    - Follow the repo's instruction files first, then bruk's conventions.
+      Match the patterns of the surrounding code.
+    - Change only paths inside `scope`.
+    - Don't fix tests that already failed at round 0 unless the design says
+      to. Never delete, skip or weaken existing tests.
+    - Log choices with source `repo` when a repo rule or pattern decided them.
+
+#### 21. `skills/verk/references/verification.md` (Modify)
+
+*   **Proposed Changes**: Document `baseline`, `fail_regex`, `metric`,
+    `manual`, `scope` and `harness` with the rules from item 18. Add an
+    existing-repo example: a pytest baseline check with
+    `"fail_regex": "^FAILED (\\S+)"`, a new tests check, a metric check with
+    `improve_pct`, a manual check, and a `scope`. Say that a check that needs
+    a display, a GPU in a headed browser, a device or a person is a manual
+    check, and that every plan in an existing repo includes the probe's
+    build or test command as a baseline check.
+
+#### 22. `skills/verk/references/gates.md` (Modify)
+
+*   **Proposed Changes**: Add `repo` to the precedence order, between `brief`
+    and `convention`. The egm-review row's context becomes "no additional
+    context, or `.verk/codebase.md` in an existing repo".
+
+#### 23. `skills/verk/references/decisions.md` (Modify)
+
+*   **Proposed Changes**: The file is `docs/designs/<slug>.decisions.md`.
+    Add the source form `repo: "<file>: <rule>"` or `repo: pattern in
+    <paths>`. PR order: `judgment (unlisted gate)`, `judgment`, `repo`,
+    `convention`, `brief`.
+
+#### 24. `tests/test_verk.py` (Modify)
+
+*   **Proposed Changes**: Replace the `check-empty` cases with `repo-kind`
+    cases (same inputs, now `empty` or `existing`). Add:
+    - **`state`:** `--kind`; a version 1 state loading with defaults;
+      `set-freeze` choosing harness or build mode.
+    - **`check-plan`:** every new rule from item 18, with each kind.
+    - **`verify`:** `--plan` without state; a manual check skipped; a metric
+      with absolute and relative targets, both goals, and the median of
+      several runs; a metric whose output doesn't match; a baseline check
+      that fails with only old test ids (passes), with a new id (fails), and
+      without `fail_regex` (known failing); `out_of_scope`;
+      `harness_modified`.
+    - **`baseline`:** `skipped` when empty; refuses when HEAD isn't the
+      freeze commit; stores checks, metrics and test count; the
+      `improve_pct` error.
+    - **`stall`:** `metric-miss` repeating into `stall:target`; a mix of
+      metric misses and a failing check still giving `stall:repeat`;
+      harness mode switching to build and printing `continue`;
+      `out-of-scope` and `harness-modified` fingerprints.
+
+#### 25. `tests/MANUAL.md` (Modify)
+
+*   **Proposed Changes**: Add three runs:
+    - **Existing repo:** a throwaway copy of a small project with tests, one
+      of which already fails. Check the scan, the probe line, the baseline
+      in the PR, and that the old failure didn't block the run.
+    - **Missed target:** a plan with an unreachable `target`. Check that the
+      run ends in a draft "Evaluation:" PR without a question.
+    - **Probe failure:** an existing repo with a dependency on a path outside
+      the repo, in the container. Check the "Proceed anyway / Stop" question.
+
+#### 26. `README.md` (Modify)
+
+*   **Proposed Changes**: Edited with bruk's `readme` skill in edit mode.
+    Usage covers empty and existing repos. The Limits section drops "empty
+    or near-empty repos only" and adds manual checks and the container's
+    limits for repos that need the host.
+
+#### 27. `.claude-plugin/plugin.json` (Modify)
+
+*   **Proposed Changes**: `version: "0.2.0"`.
+
 ### Verification Plan
 
 *   **Unit tests**: `python3 -m unittest discover -s tests` passes.
@@ -1114,7 +1736,8 @@ target repo as the working directory.
     `verk:verk-implementer`, and `/verk` appears among the skills.
 *   **Syntax check**: `python3 -m py_compile scripts/verk.py` passes.
 *   **E2E**: `tests/MANUAL.md` completed once before the first release, with
-    results recorded in the PR.
+    results recorded in the PR. For v0.2.0, its three new runs are completed
+    before release, with results recorded in that PR.
 
 --------------------------------------------------------------------------------
 

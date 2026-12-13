@@ -53,17 +53,18 @@ class RepoTest(unittest.TestCase):
         sh(self.repo, "git", "add", path)
         sh(self.repo, "git", "commit", "-q", "-m", msg)
 
-    def init_state(self, slug="demo"):
-        return self.run_verk("state", "init", "--slug", slug, "--base-branch", "main",
-                             "--egm-root", "/egm", "--egm-version", "0.2.0")
+    def init_state(self, slug="demo", kind="empty"):
+        return self.run_verk("state", "init", "--slug", slug, "--kind", kind,
+                             "--base-branch", "main", "--egm-root", "/egm",
+                             "--egm-version", "0.2.0")
 
     def state(self):
         return json.loads((self.repo / ".verk/state.json").read_text())
 
-    def write_doc(self, checks, slug="demo"):
+    def write_doc(self, checks, slug="demo", **extra):
         doc = self.repo / "docs" / "designs" / f"{slug}.md"
         doc.parent.mkdir(parents=True, exist_ok=True)
-        block = json.dumps({"checks": checks}, indent=2)
+        block = json.dumps({"checks": checks, **extra}, indent=2)
         doc.write_text(f"# Demo\n\n### Verification Plan\n\n```json\n{block}\n```\n")
         return doc
 
@@ -102,22 +103,22 @@ class LocateTest(RepoTest):
         self.assertEqual(json.loads(self.out("locate", "egm"))["root"], "/local")
 
 
-class CheckEmptyTest(RepoTest):
+class RepoKindTest(RepoTest):
     def test_no_commits(self):
-        self.assertEqual(self.out("check-empty"), "ok")
+        self.assertEqual(self.out("repo-kind"), "empty")
 
     def test_allowed_files(self):
         for f in ("README.md", "LICENSE", ".gitignore", ".github/workflows/x.yml"):
             self.commit(f)
-        self.assertEqual(self.out("check-empty"), "ok")
+        self.assertEqual(self.out("repo-kind"), "empty")
 
-    def test_nested_readme_not_allowed(self):
+    def test_nested_readme_is_existing(self):
         self.commit("docs/README.md")
-        self.assertIn("docs/README.md", self.out("check-empty", expect=1))
+        self.assertEqual(self.out("repo-kind"), "existing")
 
-    def test_code_not_allowed(self):
+    def test_code_is_existing(self):
         self.commit("main.py")
-        self.assertIn("main.py", self.out("check-empty", expect=1))
+        self.assertEqual(self.out("repo-kind"), "existing")
 
 
 class SlugTest(RepoTest):
@@ -147,6 +148,37 @@ class StateTest(RepoTest):
         self.assertIsNone(s["test_count"])
         self.assertIsNone(s["conventions"])
         self.assertEqual(s["hints"], [])
+        self.assertEqual((s["version"], s["kind"], s["mode"]), (2, "empty", "build"))
+        self.assertEqual(s["decisions_file"], "docs/designs/demo.decisions.md")
+        self.assertIsNone(s["baseline"])
+
+    def test_init_kind(self):
+        self.init_state(kind="existing")
+        self.assertEqual(self.state()["kind"], "existing")
+
+    def test_v1_state_loads_with_defaults(self):
+        self.init_state()
+        old = self.state()
+        for key in ("kind", "decisions_file", "mode", "baseline", "harness_commit"):
+            del old[key]
+        old["version"] = 1
+        (self.repo / ".verk/state.json").write_text(json.dumps(old))
+        s = json.loads(self.out("state", "get"))
+        self.assertEqual((s["kind"], s["decisions_file"], s["mode"]),
+                         ("empty", "DECISIONS.md", "build"))
+
+    def test_set_freeze_picks_mode(self):
+        self.commit("README.md")
+        self.init_state(kind="existing")
+        self.write_doc([{"id": "tests", "command": "true", "baseline": True}])
+        self.run_verk("state", "set-freeze")
+        self.assertEqual(self.state()["mode"], "build")
+        self.write_doc([{"id": "tests", "command": "true", "baseline": True},
+                        {"id": "m", "command": "echo 1",
+                         "metric": {"regex": "(\\d+)", "goal": "lower", "target": 5}}],
+                       harness=["bench/"])
+        self.run_verk("state", "set-freeze")
+        self.assertEqual(self.state()["mode"], "harness")
 
     def test_get_without_state(self):
         self.run_verk("state", "get", expect=3)
@@ -222,6 +254,70 @@ class CheckPlanTest(RepoTest):
         self.write_doc([{"id": "tests", "command": "true", "count_regex": "(unclosed"}])
         self.assertIn("count_regex", self.out("check-plan", expect=1))
 
+    def errors(self, checks, kind=None, **extra):
+        self.write_doc(checks, **extra)
+        args = ["check-plan"] + (["--kind", kind] if kind else [])
+        proc = self.run_verk(*args, expect=None)
+        if proc.returncode == 0:
+            return []
+        return json.loads(proc.stdout)["errors"]
+
+    TESTS = {"id": "tests", "command": "true"}
+    BASE = {"id": "tests", "command": "true", "baseline": True}
+
+    @staticmethod
+    def metric(**m):
+        return {"id": "m", "command": "echo 1",
+                "metric": {"regex": "(\\d+)", "goal": "lower", **m}}
+
+    def test_manual_check(self):
+        self.assertEqual(self.errors([self.TESTS, {"id": "look", "manual": "open it"}]), [])
+        self.assertTrue(self.errors([self.TESTS, {"id": "look", "manual": "x", "command": "y"}]))
+        self.assertTrue(self.errors([self.TESTS, {"id": "look"}]))
+        self.assertTrue(self.errors([self.TESTS, {"id": "look", "manual": "x", "baseline": True}]))
+        self.assertTrue(self.errors([self.TESTS, {"id": "tests-eye", "manual": "x"}]))
+        self.assertTrue(self.errors([{"id": "tests", "manual": "x"}]))
+
+    def test_fail_regex(self):
+        ok = dict(self.BASE, fail_regex="^FAILED (\\S+)")
+        self.assertEqual(self.errors([ok], kind="existing"), [])
+        self.assertTrue(self.errors([dict(self.TESTS, fail_regex="(x)")], kind="existing"))
+        self.assertTrue(self.errors([dict(self.BASE, fail_regex="no group")], kind="existing"))
+
+    def test_metric_rules(self):
+        self.assertEqual(self.errors([self.TESTS, self.metric(target=5)]), [])
+        self.assertEqual(self.errors([self.BASE, self.metric(improve_pct=20, runs=5)],
+                                     kind="existing"), [])
+        for bad in (dict(target=5, improve_pct=5), dict(), dict(target="5"),
+                    dict(improve_pct=100), dict(target=5, runs=0), dict(target=5, runs=21)):
+            self.assertTrue(self.errors([self.TESTS, self.metric(**bad)]), bad)
+        m = self.metric(target=5)
+        m["metric"]["goal"] = "faster"
+        self.assertTrue(self.errors([self.TESTS, m]))
+        m = self.metric(target=5)
+        m["metric"]["regex"] = "\\d+"
+        self.assertTrue(self.errors([self.TESTS, m]))
+
+    def test_scope_and_harness(self):
+        self.assertEqual(self.errors([self.TESTS], scope=["src/"]), [])
+        self.assertTrue(self.errors([self.TESTS], scope=[]))
+        self.assertTrue(self.errors([self.TESTS], scope=["../x"]))
+        self.assertTrue(self.errors([self.TESTS], scope=["/abs"]))
+        self.assertTrue(self.errors([self.BASE], kind="existing", harness=["bench/"]))
+        self.assertEqual(self.errors([self.BASE, self.metric(target=5)], kind="existing",
+                                     harness=["bench/"]), [])
+
+    def test_kind_rules(self):
+        self.assertTrue(self.errors([self.TESTS], kind="existing"))
+        self.assertTrue(self.errors([self.BASE], kind="empty"))
+        self.assertTrue(self.errors([self.TESTS, self.metric(improve_pct=10)], kind="empty"))
+        self.assertTrue(self.errors([self.TESTS, self.metric(target=1)], kind="empty",
+                                    harness=["bench/"]))
+
+    def test_kind_from_state(self):
+        self.init_state(kind="existing")
+        self.assertTrue(self.errors([self.TESTS]))
+
 
 class VerifyTest(RepoTest):
     def setUp(self):
@@ -263,6 +359,51 @@ class VerifyTest(RepoTest):
         self.assertEqual(a["first_error_line"], "AssertionError: no")
         self.assertEqual(b["first_error_line"], "exit 2")
 
+    def test_plan_file_without_state(self):
+        (self.repo / ".verk/state.json").unlink()
+        plan = self.repo / "probe.json"
+        plan.write_text(json.dumps({"checks": [{"id": "build", "command": "true"},
+                                               {"id": "test", "command": "exit 3"}]}))
+        self.assertEqual(self.out("verify", "--plan", str(plan), "out.json"), "failed")
+        report = json.loads((self.repo / "out.json").read_text())
+        self.assertEqual(report["round"], "probe")
+        self.assertEqual([c["passed"] for c in report["checks"]], [True, False])
+
+    def test_manual_skipped(self):
+        self.write_doc([{"id": "tests", "command": "true"},
+                        {"id": "look", "manual": "touch should-not-exist"}])
+        look = self.verify()["checks"][1]
+        self.assertEqual((look["manual"], look["passed"]), (True, True))
+        self.assertFalse((self.repo / "should-not-exist").exists())
+
+    def test_metric_absolute_target_median(self):
+        counter = self.repo / "n"
+        counter.write_text("0")
+        # Prints 1, 9, 3 on successive runs: median 3.
+        cmd = ("n=$(cat n); n=$((n+1)); echo $n > n; "
+               "case $n in 1) echo 'ms=1';; 2) echo 'ms=9';; *) echo 'ms=3';; esac")
+        self.write_doc([{"id": "tests", "command": "true"},
+                        {"id": "lat", "command": cmd,
+                         "metric": {"regex": "ms=([0-9.]+)", "goal": "lower", "target": 4}}])
+        m = self.verify()["checks"][1]
+        self.assertEqual((m["values"], m["median"], m["passed"]), ([1.0, 9.0, 3.0], 3.0, True))
+
+    def test_metric_miss(self):
+        self.write_doc([{"id": "tests", "command": "true"},
+                        {"id": "fps", "command": "echo fps=50",
+                         "metric": {"regex": "fps=(\\d+)", "goal": "higher", "target": 60, "runs": 1}}])
+        m = self.verify()["checks"][1]
+        self.assertEqual((m["passed"], m["metric_miss"]), (False, True))
+        self.assertIn("misses target", m["first_error_line"])
+
+    def test_metric_no_match_is_not_a_miss(self):
+        self.write_doc([{"id": "tests", "command": "true"},
+                        {"id": "fps", "command": "echo nothing",
+                         "metric": {"regex": "fps=(\\d+)", "goal": "higher", "target": 60}}])
+        m = self.verify()["checks"][1]
+        self.assertEqual((m["passed"], m["metric_miss"]), (False, False))
+        self.assertIn("no metric value", m["first_error_line"])
+
     def test_doc_modified_after_freeze(self):
         doc = self.write_doc([{"id": "tests", "command": "true"}])
         sh(self.repo, "git", "add", ".")
@@ -271,6 +412,137 @@ class VerifyTest(RepoTest):
         self.assertTrue(self.verify()["doc_unchanged"])
         doc.write_text(doc.read_text() + "\nedited\n")
         self.assertFalse(self.verify()["doc_unchanged"])
+
+
+class ExistingRepoTest(RepoTest):
+    """Freeze, baseline and later rounds in an existing repo."""
+
+    def setUp(self):
+        super().setUp()
+        self.commit("app.py", "v1")
+        self.init_state(kind="existing")
+
+    def freeze(self, checks, **extra):
+        self.write_doc(checks, **extra)
+        sh(self.repo, "git", "add", "docs")
+        sh(self.repo, "git", "commit", "-q", "-m", "docs: design")
+        self.run_verk("state", "set-freeze")
+
+    def verify(self, n=1):
+        self.out("verify", f".verk/rounds/{n}/verify.json", expect=None)
+        return json.loads((self.repo / f".verk/rounds/{n}/verify.json").read_text())
+
+    # A fake test runner: prints FAILED lines from the file 'failing'.
+    SUITE = {"id": "tests", "baseline": True, "fail_regex": "^FAILED (\\S+)",
+             "count_regex": "(\\d+) ran",
+             "command": "echo '4 ran'; f=$(cat failing 2>/dev/null); "
+                        "for t in $f; do echo FAILED $t; done; test -z \"$f\""}
+
+    def test_baseline_skipped_when_empty(self):
+        state = self.state()
+        state["kind"] = "empty"
+        (self.repo / ".verk/state.json").write_text(json.dumps(state))
+        self.assertEqual(self.out("baseline"), "skipped")
+
+    def test_baseline_refuses_off_freeze(self):
+        self.freeze([self.SUITE])
+        self.commit("app.py", "v2")
+        self.assertIn("freeze commit", self.run_verk("baseline", expect=1).stderr)
+
+    def test_baseline_records_and_old_failures_pass(self):
+        (self.repo / "failing").write_text("test_old")
+        self.freeze([self.SUITE])
+        base = json.loads(self.out("baseline"))
+        self.assertEqual(base["checks"]["tests"], {"passed": False, "failed_ids": ["test_old"]})
+        self.assertEqual(self.state()["test_count"], 4)
+        self.assertTrue((self.repo / ".verk/rounds/0/verify.json").exists())
+        # Same old failure: passes.
+        self.assertTrue(self.verify()["checks"][0]["passed"])
+        # A new failure: fails and is named.
+        (self.repo / "failing").write_text("test_old test_new")
+        check = self.verify()["checks"][0]
+        self.assertFalse(check["passed"])
+        self.assertEqual(check["new_failed_ids"], ["test_new"])
+        self.assertEqual(check["first_error_line"], "new failures: test_new")
+
+    def test_failing_without_ids_after_baseline_fails(self):
+        (self.repo / "failing").write_text("test_old")
+        self.freeze([self.SUITE])
+        self.out("baseline")
+        suite = dict(self.SUITE, command="echo crash >&2; exit 2")
+        self.write_doc([suite])  # the doc edit is caught separately; check judging here
+        self.assertFalse(self.verify()["checks"][0]["passed"])
+
+    def test_known_failing_without_fail_regex(self):
+        self.freeze([{"id": "tests", "baseline": True, "command": "exit 1"}])
+        base = json.loads(self.out("baseline"))
+        self.assertIsNone(base["checks"]["tests"]["failed_ids"])
+        check = self.verify()["checks"][0]
+        self.assertEqual((check["passed"], check.get("known_failing")), (True, True))
+
+    def test_baseline_that_passed_must_keep_passing(self):
+        self.freeze([{"id": "tests", "baseline": True, "command": "test ! -f broken"}])
+        self.out("baseline")
+        (self.repo / "broken").write_text("")
+        self.assertFalse(self.verify()["checks"][0]["passed"])
+
+    def test_improve_pct_against_baseline(self):
+        (self.repo / "ms").write_text("10")
+        metric = {"id": "lat", "command": "echo ms=$(cat ms)",
+                  "metric": {"regex": "ms=(\\d+)", "goal": "lower", "improve_pct": 20, "runs": 1}}
+        self.freeze([dict(self.SUITE), metric])
+        self.assertEqual(json.loads(self.out("baseline"))["metrics"], {"lat": 10.0})
+        (self.repo / "ms").write_text("9")
+        m = self.verify()["checks"][1]
+        self.assertEqual((m["target_value"], m["passed"], m["metric_miss"]), (8.0, False, True))
+        (self.repo / "ms").write_text("8")
+        self.assertTrue(self.verify()["checks"][1]["passed"])
+
+    def test_improve_pct_without_value_or_harness_errors(self):
+        metric = {"id": "lat", "command": "echo none",
+                  "metric": {"regex": "ms=(\\d+)", "goal": "lower", "improve_pct": 20, "runs": 1}}
+        self.freeze([dict(self.SUITE), metric])
+        self.assertIn("no baseline value", self.run_verk("baseline", expect=1).stderr)
+
+    def test_out_of_scope(self):
+        self.freeze([{"id": "tests", "baseline": True, "command": "true"}], scope=["pkg/"])
+        self.out("baseline")
+        self.commit("pkg/a.py")
+        self.commit("docs/designs/demo.decisions.md")
+        self.assertEqual(self.verify()["out_of_scope"], [])
+        self.commit("other/b.py")
+        self.assertEqual(self.verify()["out_of_scope"], ["other/b.py"])
+
+    def harness_plan(self):
+        bench = {"id": "lat", "command": "test -f bench/run && echo ms=$(cat ms)",
+                 "metric": {"regex": "ms=(\\d+)", "goal": "lower", "improve_pct": 20, "runs": 1}}
+        new_tests = {"id": "tests-new", "command": "exit 1"}
+        return [{"id": "tests", "baseline": True, "command": "true"}, bench, new_tests]
+
+    def test_harness_mode_flow(self):
+        (self.repo / "ms").write_text("10")
+        self.freeze(self.harness_plan(), harness=["bench/"])
+        self.assertEqual(self.state()["mode"], "harness")
+        self.assertEqual(json.loads(self.out("baseline"))["metrics"], {"lat": None})
+        # Harness round: builds bench/ only. New tests aren't counted yet.
+        self.commit("bench/run")
+        report = self.verify()
+        self.assertEqual(report["out_of_scope"], [])
+        self.assertFalse(report["checks"][2]["counted"])
+        self.assertEqual(self.out("stall", ".verk/rounds/1/verify.json"), "continue")
+        s = self.state()
+        self.assertEqual((s["mode"], s["baseline"]["metrics"]["lat"]), ("build", 10.0))
+        self.assertIsNotNone(s["harness_commit"])
+        # Build mode: editing the harness is caught.
+        self.commit("bench/run", "changed")
+        self.assertTrue(self.verify(2)["harness_modified"])
+
+    def test_harness_round_outside_harness_is_out_of_scope(self):
+        self.freeze(self.harness_plan(), harness=["bench/"])
+        self.out("baseline")
+        self.commit("bench/run")
+        self.commit("app.py", "optimized too early")
+        self.assertEqual(self.verify()["out_of_scope"], ["app.py"])
 
 
 class StallTest(RepoTest):
@@ -349,6 +621,35 @@ class StallTest(RepoTest):
         self.assertEqual(self.report([self.fail()]), "continue")
         self.run_verk("state", "answer-stall", "more")
         self.assertEqual(self.state()["round_cap"], 15)
+
+    @staticmethod
+    def miss(cid="lat"):
+        return {"id": cid, "passed": False, "exit_code": 0, "metric_miss": True,
+                "first_error_line": "median 9 misses target 8 (lower is better)"}
+
+    def test_metric_miss_ends_in_target(self):
+        self.assertEqual(self.report([self.miss()]), "continue")
+        self.assertEqual(self.state()["last_fingerprints"], ["metric-miss:lat"])
+        self.report([self.miss()])
+        self.assertEqual(self.report([self.miss()]), "stall:target")
+        self.assertEqual(self.state()["stall"]["reason"], "target")
+
+    def test_metric_miss_with_failure_is_repeat(self):
+        self.report([self.miss(), self.fail()])
+        self.report([self.miss(), self.fail()])
+        self.assertEqual(self.report([self.miss(), self.fail()]), "stall:repeat")
+
+    def test_uncounted_checks_ignored(self):
+        uncounted = dict(self.fail(), counted=False)
+        self.assertEqual(self.report([uncounted]), "pass")
+
+    def test_scope_and_harness_fingerprints(self):
+        path = self.repo / ".verk" / "r.json"
+        path.write_text(json.dumps({"round": 1, "doc_unchanged": True, "test_count": None,
+                                    "out_of_scope": ["x.py"], "harness_modified": True,
+                                    "checks": []}))
+        self.out("stall", str(path))
+        self.assertEqual(self.state()["last_fingerprints"], ["harness-modified", "out-of-scope"])
 
     def test_round_commit_updated(self):
         self.commit("main.py")

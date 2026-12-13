@@ -22,7 +22,9 @@ Use throwaway GitHub repos; each step that says "new repo" means a fresh one.
     - [ ] The session never ended its turn before the PR. This is the main
       risk; note exactly where it happened if it did.
     - [ ] The PR exists from `verk/<slug>` to `main`.
-    - [ ] It contains `docs/designs/<slug>.md`, `DECISIONS.md`, code and tests.
+    - [ ] It contains `docs/designs/<slug>.md`,
+      `docs/designs/<slug>.decisions.md`, code and tests.
+    - [ ] No scan or probe ran (the repo is empty).
     - [ ] The PR body has a summary, decisions to review, and a check table
       where every check passes.
     - [ ] Each check command passes when you run it by hand.
@@ -49,20 +51,71 @@ Use throwaway GitHub repos; each step that says "new repo" means a fresh one.
 
 ## 4. Preflight refusals
 
-In a near-empty repo, check that verk stops before creating anything:
+In an empty repo, check that verk stops before creating anything:
 
 - [ ] Uncommitted changes present: stops at check 2.
 - [ ] Auto mode off: stops at check 1.
 - [ ] EGM disabled (`claude plugin disable egm@egm`, then restart): stops at
   check 4.
-- [ ] A `main.py` committed: stops at check 3.
 - [ ] Version mismatch: in a copy of verk with `egm_version: 0.0.0` in
   `skills/verk/references/gates.md`, verk asks whether to proceed instead of
   stopping.
 
-## 5. Record
+## 5. Container (new repo)
+
+1.  `container/run build`, then `container/run start <owner/repo>` with
+    `GH_TOKEN` (fine-grained, that repo only) and `CLAUDE_CODE_OAUTH_TOKEN` set.
+    - [ ] `init-firewall: ok` is printed and Claude opens in `tmux`.
+2.  Run the happy path from step 1. Detach (`Ctrl-b d`) after brainstorm.
+3.  `container/run attach <owner/repo>` later.
+    - [ ] The session is still there, and the run ends with a PR.
+4.  In a second `tmux` window in the container:
+    - [ ] `curl -sS --max-time 5 https://www.wikipedia.org` fails.
+    - [ ] `iptables -F` fails with a permission error.
+    - [ ] `gh repo view <another of your repos>` fails (token scope).
+
+## 6. Existing repo (copy of a small project)
+
+1.  Push a copy of a small project with a test suite to a new repo. Make one
+    test fail on purpose, and commit it to `main`.
+2.  Run `/verk <a small feature for that project>`.
+    - [ ] verk says it's reading the codebase, and `.verk/codebase.md` lists
+      the stack, the repo's instruction files, real commands and the tests.
+    - [ ] The probe shows one line per command, the failing tests command
+      fails, and verk asks "Proceed anyway" or "Stop". Proceed.
+    - [ ] Brainstorm settles the scope (verk asks if brainstorm didn't).
+3.  When the PR is open, check:
+    - [ ] The design's plan has the test suite as a `baseline` check with a
+      `fail_regex`.
+    - [ ] `.verk/rounds/0/verify.json` exists and names the failing test.
+    - [ ] The run didn't stall on the old failure, and the PR lists it under
+      "Known failing".
+    - [ ] The check table has a "Base" column.
+    - [ ] Nothing outside the scope changed, and the PR says so.
+    - [ ] Decisions settled by the repo's own rules have source `repo`.
+
+## 7. Missed target (existing repo)
+
+1.  In the repo from step 6, start a run whose brief sets an unreachable
+    target, for example "make the test suite run in under 1 ms". During
+    brainstorm, agree to measure it with a metric check.
+    - [ ] The run ends without a question, with a **draft** PR titled
+      "Evaluation: …".
+    - [ ] Its body has a table of the metric's median per round, from round
+      0, with the target.
+
+## 8. Probe failure in the container
+
+1.  Make a repo whose `package.json` depends on `file:../not-in-repo`, and
+    run verk on it in the container (step 5).
+    - [ ] The probe shows `npm install` failing with its first error line.
+    - [ ] "Stop" ends the run before brainstorm, and keeps the branch.
+    - [ ] `/verk resume` runs the scan and the probe again.
+
+## 9. Record
 
 - Token use for the happy path (from `/cost`):
 - Wall-clock time from the end of brainstorm to the PR:
 - Rounds used:
-- Number of `judgment` entries in `DECISIONS.md`:
+- Number of `judgment` entries in the decisions file:
+- For step 6: rounds used, and the time the scan and the probe took.
