@@ -545,6 +545,84 @@ class ExistingRepoTest(RepoTest):
         self.assertEqual(self.verify()["out_of_scope"], ["app.py"])
 
 
+class StopHookTest(RepoTest):
+    """The Stop hook blocks only the session running an unattended phase."""
+
+    def setUp(self):
+        super().setUp()
+        self.commit("README.md")
+        self.init_state()
+
+    def hook(self, session="s1", cwd=None, raw=None):
+        env = dict(os.environ, VERK_PLUGINS_FILE=str(self.registry))
+        env.pop("CLAUDE_CODE_SESSION_ID", None)
+        stdin = raw if raw is not None else json.dumps(
+            {"session_id": session, "cwd": str(cwd or self.repo),
+             "hook_event_name": "Stop", "stop_hook_active": False})
+        proc = subprocess.run([sys.executable, str(SCRIPT), "stop-hook"], cwd=self.tmp.name,
+                              input=stdin, capture_output=True, text=True, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout) if proc.stdout.strip() else None
+
+    def take_over(self, phase="draft", session="s1"):
+        self.run_verk("state", "set-session", session)
+        self.run_verk("state", "set", f"phase={phase}")
+
+    def test_blocks_owner_in_unattended_phases(self):
+        for phase in ("draft", "review", "freeze", "implement", "pr"):
+            self.take_over(phase)
+            out = self.hook()
+            self.assertEqual(out["decision"], "block", phase)
+            self.assertIn(phase, out["reason"])
+            # Paths must be absolute: the session's cwd is the target repo.
+            self.assertIn(str(SCRIPT.parent.parent / "skills/verk/references/gates.md"), out["reason"])
+            self.assertIn(f"python3 {SCRIPT} state set-stall", out["reason"])
+
+    def test_lets_attended_and_finished_phases_end(self):
+        for phase in ("preflight", "brainstorm", "done", "stopped"):
+            self.take_over(phase)
+            self.assertIsNone(self.hook(), phase)
+
+    def test_other_session_never_blocked(self):
+        self.take_over()
+        self.assertIsNone(self.hook(session="s2"))
+
+    def test_no_session_recorded(self):
+        self.run_verk("state", "set", "phase=implement")
+        self.assertIsNone(self.hook())
+
+    def test_open_stall_lets_turn_end(self):
+        self.take_over("implement")
+        self.run_verk("state", "set-stall", "repeat", "x")
+        self.assertIsNone(self.hook())
+
+    def test_subdirectory_cwd(self):
+        self.take_over()
+        (self.repo / "src").mkdir()
+        self.assertEqual(self.hook(cwd=self.repo / "src")["decision"], "block")
+
+    def test_no_state_or_not_a_repo(self):
+        (self.repo / ".verk/state.json").unlink()
+        self.assertIsNone(self.hook())
+        self.assertIsNone(self.hook(cwd=self.tmp.name))
+
+    def test_bad_input_never_blocks(self):
+        self.take_over()
+        self.assertIsNone(self.hook(raw="not json"))
+        (self.repo / ".verk/state.json").write_text("{broken")
+        self.assertIsNone(self.hook())
+
+    def test_set_session_from_env_and_placeholder(self):
+        env = dict(os.environ, VERK_PLUGINS_FILE=str(self.registry), CLAUDE_CODE_SESSION_ID="env-id")
+        subprocess.run([sys.executable, str(SCRIPT), "state", "set-session"], cwd=self.repo,
+                       env=env, check=True, capture_output=True)
+        self.assertEqual(self.state()["session_id"], "env-id")
+        # An unsubstituted ${CLAUDE_SESSION_ID} falls back to the env var.
+        subprocess.run([sys.executable, str(SCRIPT), "state", "set-session", "${CLAUDE_SESSION_ID}"],
+                       cwd=self.repo, env=env, check=True, capture_output=True)
+        self.assertEqual(self.state()["session_id"], "env-id")
+
+
 class StallTest(RepoTest):
     def setUp(self):
         super().setUp()

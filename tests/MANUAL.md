@@ -21,6 +21,8 @@ Use throwaway GitHub repos; each step that says "new repo" means a fresh one.
     - [ ] No question appeared after brainstorm.
     - [ ] The session never ended its turn before the PR. This is the main
       risk; note exactly where it happened if it did.
+    - [ ] If the transcript shows "Stop hook" feedback, the run went on
+      after it. Note which phase and gate it was.
     - [ ] The PR exists from `verk/<slug>` to `main`.
     - [ ] It contains `docs/designs/<slug>.md`,
       `docs/designs/<slug>.decisions.md`, code and tests.
@@ -112,10 +114,23 @@ In an empty repo, check that verk stops before creating anything:
     - [ ] "Stop" ends the run before brainstorm, and keeps the branch.
     - [ ] `/verk resume` runs the scan and the probe again.
 
-## 9. Record
+## 9. Stop hook
+
+1.  Start a run in a new repo and let it reach Phase 2 (draft).
+2.  Press Esc to interrupt, then type "stop here and wait for me".
+    - [ ] The session ends its turn. The interrupt let you in, and your
+      request makes the model set the phase to `stopped`. If it doesn't, the
+      hook sends it back to work; note what happened.
+3.  In a second session in the same repo, during another run's Phase 5, ask
+    an unrelated question.
+    - [ ] That session ends its turn normally (the hook only follows the
+      session that runs verk).
+
+## 10. Record
 
 - Token use for the happy path (from `/cost`):
 - Wall-clock time from the end of brainstorm to the PR:
 - Rounds used:
 - Number of `judgment` entries in the decisions file:
 - For step 6: rounds used, and the time the scan and the probe took.
+- How many times the Stop hook sent a session back, and at which gates.

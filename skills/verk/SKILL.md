@@ -193,6 +193,9 @@ EGM's skills can't be started with the Skill tool. To run one:
   formal design document)", and don't tell the user to run anything.
 - If `.verk/egm/concepts_brief.md` doesn't exist, tell the user (they are
   still here) and stop.
+- Run `V state set-session "${CLAUDE_SESSION_ID}"`. This lets verk's Stop
+  hook keep this session (and only this one) from ending its turn while the
+  run is unattended.
 - Tell the user, in one line, that you are taking over now and will come back
   only with a PR or a stall question. Then continue to step 6 **in the same
   turn**.
@@ -206,7 +209,9 @@ before you answer any EGM gate. In short:
   choice in the decisions file, and continue in the same turn.
 - Never end your turn between the start of step 6 and either the PR or a
   stall question. Ending a turn means waiting for a human, and nobody is
-  watching.
+  watching. verk's Stop hook enforces this: if you try to stop in these
+  phases without an open stall, it sends you back with a reminder. Follow
+  it; don't argue with it.
 - Never call AskUserQuestion except in step 10.
 - At the start of each phase, re-read `.verk/state.json` and the decisions
   file from disk (and `.verk/codebase.md` in an existing repo). Don't rely on what remains in the conversation.
@@ -370,6 +375,8 @@ Record the answer with `V state answer-stall hint "<text>"`,
 
 - Run `V state get`. If it fails, tell the user there is no verk run in this
   repo, and stop.
+- Run `V state set-session "${CLAUDE_SESSION_ID}"`, so the Stop hook follows
+  the run into this session.
 - Re-run preflight check 1, and the `gh repo view` and `gh auth status` parts
   of check 2. Don't check for a clean tree yet. If the phase is `preflight`,
   `brainstorm`, `draft` or `review`, also re-run check 4.

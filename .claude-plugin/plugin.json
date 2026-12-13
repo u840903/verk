@@ -1,6 +1,6 @@
 {
   "name": "verk",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Claude Code plugin that takes an EGM brainstorm to a pull request with passing checks",
   "author": {
     "name": "u840903"

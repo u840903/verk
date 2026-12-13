@@ -65,7 +65,7 @@ These are the only gates with a fixed answer:
 | :--- | :--- | :--- | :--- |
 | egm-brainstorm | 4 | Hand-off | "Proceed to egm-draft (Initialize formal design document)". Continue in the same turn; don't tell the user to run anything. |
 | egm-draft | 1.5 | Author fallback (asked only when the brief, `git config user.name` and `GIT_AUTHOR_NAME` all fail) | "verk" |
-| egm-draft | 6.1 | Reconcile against the brief | Follow the brief. Log each contradiction as a `brief` entry. |
+| egm-draft | 6.1 | Reconcile against the brief | Follow the brief, unless the draft decided differently because of something in the code that the brief didn't know (EGM: "the draft can be right, because drafting reads code that the brainstorm did not"). Then keep the draft and log it as `judgment`, quoting the brief, the draft and the code (file and line). Log every other contradiction as a `brief` entry. |
 | egm-draft | 6.2 | Where to save | Skipped: verk starts egm-draft with the target file `docs/designs/<slug>.md`. |
 | egm-review | 1–2 | Target, context, preset | The design doc; "no additional context" in an empty repo, or `.verk/codebase.md` in an existing repo; `Step: uninterrupted`. |
 | egm-review | 1.3 | Links outside the working directory, or URLs | Leave them all out, as EGM's unattended rule says. |

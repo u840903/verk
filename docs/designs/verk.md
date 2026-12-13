@@ -3,7 +3,8 @@
 *   **Author:** u840903
 *   **Status:** Proposed
 *   **Date:** 2026-12-09
-*   **Revised:** 2026-12-13, support for existing repositories (v0.2.0)
+*   **Revised:** 2026-12-13, support for existing repositories (v0.2.0);
+    a Stop hook that enforces the autonomy rule (v0.3.0)
 
 --------------------------------------------------------------------------------
 
@@ -236,6 +237,7 @@ None. Testing verk end to end is settled as a manual checklist
 | Conventions | bruk's `skills/conventions/SKILL.md` and `<language>.md`, read as plain files from bruk's `installPath`. A notice is shown if either is missing. |
 | Stall | Defined once, in "Stalls and resume". |
 | Permissions | Auto mode is required. A refused command leads to a stall. |
+| Enforcing the autonomy rule | A Stop hook sends the running session back to work if it tries to end its turn in an unattended phase without an open stall. |
 | Verification | A script (`verk.py verify`) runs the design doc's checks. |
 | Existing repos | Allowed. The repo kind (`empty` or `existing`) is detected at preflight and stored in state. |
 | Understanding existing code | A read-only scan writes `.verk/codebase.md` before brainstorm. Every EGM step gets it as context. EGM's code-reading reviewers check the design against the code itself. |
@@ -438,6 +440,43 @@ EGM's other rules still apply: artifact-first output, plain English,
 stress-testing, and no production code before Phase 5. verk re-reads this rule
 before each EGM gate, so a compaction in the middle of a phase doesn't drop it.
 
+**Why the rule needs enforcing.** Claude Code's documentation says that auto
+mode "nudges Claude to keep working without stopping for clarifying
+questions, though Claude still asks when your prompt or a skill explicitly
+relies on it". EGM's skills rely on asking explicitly, and they allow a
+question in plain chat. A plain-chat question ends the turn, and the session
+then waits for a person. The question tool is no better: it is on the list of
+"actions no mode auto-approves", including bypass mode, and "questions stay
+open until you answer them" by default.
+
+**The Stop hook.** verk ships a `Stop` hook (`hooks/hooks.json`) that runs
+`verk.py stop-hook` whenever the main agent finishes responding. It returns
+`{"decision": "block", "reason": ...}`, which Claude Code documents as
+"prevents Claude from stopping", only when all of these hold:
+- the repo has `.verk/state.json`;
+- the hook's `session_id` equals the `session_id` verk recorded when it took
+  over, so another session in the same repo is never blocked;
+- the phase is `draft`, `review`, `freeze`, `implement` or `pr`;
+- no stall is open. A stall question is the one time the run should wait.
+
+The reason tells the model to answer the gate itself, as `gates.md` says, and
+continue. It names `gates.md`, the skill and `verk.py` by absolute path: the
+session's working directory is the target repo, and a live test showed a
+model searching the target repo for a relative `skills/verk/...` path. It also names the two ways out: record a stall, or, only if the
+user asked in the conversation, set the phase to `stopped`. Any error in the
+hook lets the turn end, so a broken state file can't trap a session. Claude
+Code's own cap also applies: "after stop hooks have continued the turn eight
+times in a row, Claude Code overrides the next block and ends the turn", and
+the count "resets each time Claude calls a tool". A model that keeps stopping
+without doing any work gets eight reminders and then stops, as it would
+without the hook. A user interrupt doesn't fire the Stop hook, so the user can
+always take over.
+
+verk records the session with `verk.py state set-session
+"${CLAUDE_SESSION_ID}"` when brainstorm ends and again on `/verk resume`. If
+the placeholder isn't substituted, it uses `CLAUDE_CODE_SESSION_ID` from the
+environment.
+
 **How a gate is answered:**
 
 1.  **Fixed answers** from the gate table (`references/gates.md`), for the few
@@ -468,7 +507,7 @@ The gate table has these rows and no others:
 | :--- | :--- | :--- | :--- |
 | egm-brainstorm | 4 | Hand-off | "Proceed to egm-draft (Initialize formal design document)", continue in the same turn |
 | egm-draft | 1.5 | Author fallback (asked only after brief, `git config` and `GIT_AUTHOR_NAME` fail) | "verk" |
-| egm-draft | 6.1 | Reconcile against the brief | Follow the brief; log each contradiction as a `brief` entry |
+| egm-draft | 6.1 | Reconcile against the brief | Follow the brief, unless the draft differs because of code the brief didn't know; then keep the draft and log it as `judgment` with the code as evidence. Log every other contradiction as `brief` |
 | egm-draft | 6.2 | Where to save | Skipped: verk starts egm-draft with the target file `docs/designs/<slug>.md`, and EGM skips this gate when a target file is given |
 | egm-review | 1–2 | Target, context, preset | The design doc; "no additional context"; `Step: uninterrupted` |
 | egm-review | 1.3 | Links outside the working directory | Leave all out, as EGM's unattended rule says |
@@ -712,6 +751,7 @@ check.
 - in an existing repo, the baseline: each baseline check's round-0 result and
   failing test ids, and each metric's baseline median;
 - the implement mode, `harness` or `build`;
+- the id of the session running the unattended phases, for the Stop hook;
 - the design doc path and `freeze_commit`;
 - the round counters and `round_commit`;
 - the last fingerprints and the test count;
@@ -729,7 +769,8 @@ skills/verk/references/gates.md        autonomy rule and fixed-answer table
 skills/verk/references/verification.md Verification Plan check format
 skills/verk/references/decisions.md    decisions file entry format
 agents/verk-implementer.md             implementer subagent
-scripts/verk.py                        locate, repo-kind, slug, state, check-plan, verify, baseline, stall
+scripts/verk.py                        locate, repo-kind, slug, state, check-plan, verify, baseline, stall, stop-hook
+hooks/hooks.json                       the Stop hook that enforces the autonomy rule
 tests/                                 unit tests and a manual checklist
 docs/designs/verk.md                   this design
 container/                             optional isolated runner: Dockerfile, firewall, run script
@@ -775,8 +816,12 @@ later with `container/run attach <owner/repo>`.
 *   **The model may follow EGM over verk.** EGM's prompts insist on human
     answers. If the model ends its turn at a gate anyway, the run waits with
     nobody watching until the user returns. *Mitigation:* the autonomy rule
-    names each overridden EGM rule and is re-read before every gate. It can't
-    be ruled out, and the manual test checks for it.
+    names each overridden EGM rule and is re-read before every gate, and the
+    Stop hook sends the model back if it tries to end its turn. Two cases
+    remain: a model that stops eight times in a row without calling a tool,
+    which Claude Code's cap lets end; and a model that calls `AskUserQuestion`
+    outside a stall, which doesn't end the turn and so isn't caught by the
+    hook. The manual test checks for both.
 *   **An EGM update changes gates.** *Mitigation:* the general rule answers any
     gate it doesn't know, and logs it as `judgment (unlisted gate)`. A version
     mismatch is raised at preflight while the user is present.
@@ -989,6 +1034,21 @@ directory.
 *   **Reason for Rejection**: verk's summary lives in `.verk/` and never reaches
     the PR. Running bootstrap is a separate decision for the repo's owner.
 
+### Alternative P: A question timeout instead of a Stop hook
+
+Claude Code's `askUserQuestionTimeout` setting closes an unanswered question
+after 60 seconds, 5 minutes or 10 minutes, "so Claude proceeds on its own
+judgment".
+
+*   **Pros**: A documented setting, and no code in verk.
+*   **Cons**: It covers only the question tool, not a question asked in plain
+    chat followed by the end of the turn. "While your terminal reports that its
+    window is focused, the timer doesn't count down". It is a user setting that
+    verk would have to change, and verk never edits settings.
+*   **Reason for Rejection**: The Stop hook catches the case the timeout
+    misses, which is also the more likely one. Users can still set the timeout
+    themselves.
+
 --------------------------------------------------------------------------------
 
 ## Non-Functional Requirements
@@ -1032,8 +1092,8 @@ directory.
 ## Detailed Implementation Plan
 
 Items 1 to 17 built v0.1.0 and are kept as written. Items 18 to 27 are the
-v0.2.0 changes for existing repositories. Where they differ, items 18 to 27
-win.
+v0.2.0 changes for existing repositories, and items 28 to 31 are the v0.3.0
+Stop hook. Where they differ, later items win.
 
 All paths are relative to the root of the verk repo unless they say
 otherwise. EGM paths refer to EGM 0.2.0, whose skill folders use hyphens
@@ -1727,6 +1787,46 @@ target repo as the working directory.
 #### 27. `.claude-plugin/plugin.json` (Modify)
 
 *   **Proposed Changes**: `version: "0.2.0"`.
+
+#### 28. `hooks/hooks.json` (Create)
+
+*   **Type / Scope**: The plugin's hooks file, loaded by default from this
+    path.
+*   **Proposed Changes**: One `Stop` hook of type `command`:
+    `python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/verk.py stop-hook`, with a
+    10-second timeout.
+
+#### 29. `scripts/verk.py` (Modify)
+
+*   **Proposed Changes**:
+    - **`state set-session [id]`:** stores `session_id`. If the argument is
+      missing or still reads `${...}`, it uses `CLAUDE_CODE_SESSION_ID`. It
+      exits 1 if neither gives an id. State gains `session_id: null`, with the
+      same default for older state files.
+    - **`stop-hook`:** reads the hook's JSON from stdin, finds the repo from
+      its `cwd`, and prints `{"decision": "block", "reason": ...}` only under
+      the conditions in "The Stop hook". It always exits 0 and prints nothing
+      on any error.
+
+#### 30. `skills/verk/SKILL.md` and `references/gates.md` (Modify)
+
+*   **Proposed Changes**:
+    - Run `V state set-session "${CLAUDE_SESSION_ID}"` at the end of
+      brainstorm and at the start of resume.
+    - Tell the model that the Stop hook enforces the autonomy rule.
+    - The egm-draft 6.1 row keeps the draft when the code shows the brief is
+      wrong, and logs it as `judgment`.
+
+#### 31. `tests/test_verk.py`, `tests/MANUAL.md`, `README.md`, `plugin.json` (Modify)
+
+*   **Proposed Changes**:
+    - Unit tests for `stop-hook`: it blocks only the owning session; only
+      unattended phases; not with an open stall; from a subdirectory; and
+      never on missing state or bad input. Also `set-session` from the
+      environment.
+    - A manual check that the hook brings a stopped turn back.
+    - One README line.
+    - `version: "0.3.0"`.
 
 ### Verification Plan
 
