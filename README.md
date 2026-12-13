@@ -110,7 +110,15 @@ claude plugin validate .claude-plugin/plugin.json
 container/run build
 ```
 
-Load a checkout with `claude --plugin-dir .`. Before a release, run the [manual end-to-end test](tests/MANUAL.md). The design is in [docs/designs/verk.md](docs/designs/verk.md). Report problems in [issues](https://github.com/u840903/verk/issues).
+Load a checkout with `claude --plugin-dir .`.
+
+The live view page is a React app in `web/` (Vite, Tailwind CSS, shadcn/ui). Its built output in `scripts/live/` is committed, so users never need Node. After changing anything in `web/`, rebuild with Node 22 or later and commit the source and the output together:
+
+```sh
+cd web && npm ci && npm run build
+```
+
+The build also writes `scripts/live/build.json`, a hash of the source; a test fails if the source changed after the last build. For a dev server with hot reload, run `python3 scripts/verk.py live` and `npm run dev` in `web/` side by side (the dev server proxies `/api`). Two branches that both rebuild always conflict in `scripts/live/`: after merging, rebuild and commit the output. Add shadcn components with `npx shadcn@latest add <name>` in `web/`. Before a release, run the [manual end-to-end test](tests/MANUAL.md). The design is in [docs/designs/verk.md](docs/designs/verk.md). Report problems in [issues](https://github.com/u840903/verk/issues).
 
 ## License
 

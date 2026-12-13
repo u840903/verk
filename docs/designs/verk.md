@@ -857,10 +857,13 @@ agents/verk-implementer.md             implementer subagent
 agents/verk-researcher.md              read-only web research subagent
 scripts/verk.py                        locate, repo-kind, slug, state, check-plan, verify, baseline, stall, stop-hook, hook, live
 scripts/verk_live.py                   the live view's snapshot and HTTP server (imported only by `verk.py live`)
-scripts/live/index.html                the live view page
+scripts/live/index.html                the live view page, built from web/ (committed)
+scripts/live/assets/                   the page's built JS, CSS and fonts (committed)
+scripts/live/build.json                hash of the web/ source the page was built from
 skills/live/SKILL.md                   /verk:live, starts or stops the live view
 hooks/hooks.json                       the Stop hook that enforces the autonomy rule, plus PreToolUse(Agent|Task) and SubagentStop hooks that log subagents for the live view
 tests/                                 unit tests and a manual checklist
+web/                                   the live view page's source (React, Vite, Tailwind, shadcn/ui; contributors only)
 docs/designs/verk.md                   this design
 container/                             optional isolated runner: Dockerfile, firewall, run script
 README.md

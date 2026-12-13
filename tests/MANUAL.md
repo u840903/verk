@@ -136,14 +136,20 @@ In an empty repo, check that verk stops before creating anything:
 
 Run `/verk:live` and keep the page open during these.
 
-1.  **Dashboard** (`manual-dashboard`). During a real run in its review or
-    implement phase:
-    - [ ] Within 5 s the dashboard lists the run with the status and column
-      that the design's Status rules and Column rules give for its
-      `.verk/state.json`.
-    - [ ] Its flow view shows seven numbered columns with 02 to 06 outlined
-      as unattended, a decisions strip, an evidence card, and a ticker that
-      shows a new event within 5 s of it being written.
+1.  **Dashboard** (`manual-dashboard`). At a 1440 px wide window, during a
+    real run in its review or implement phase, with at least one finished
+    run:
+    - [ ] Within 5 s the dashboard lists the run, in 44 px rows grouped as
+      Needs attention, Active and Finished, with the status (icon and word)
+      and the labelled 7-dot phase stepper that the design's Status rules
+      and Column rules give for its `.verk/state.json`.
+    - [ ] Everything is dark, text uses Inter, nothing overflows
+      horizontally, and the browser console shows no CSP errors.
+    - [ ] The run page shows the header, the phase stepper with 02 to 06
+      marked unattended, the two-pane agent area, and Checks, Decisions and
+      Activity cards; Activity shows a new event within 5 s of it being
+      written.
+    - [ ] Note whether you would want to use it, and what to change.
 2.  **Hook payloads** (`manual-hook-payloads`). During a real run in its
     draft or review phase, open `.verk/events.jsonl`:
     - [ ] `agent_started` lines carry `agent_type`, `description`, `prompt`
@@ -153,21 +159,32 @@ Run `/verk:live` and keep the page open during these.
       then run one such spawn with a temporary debug hook that prints the
       payload's `session_id`, and record whether it differs from
       `state.session_id`.
-3.  **Stall card** (`manual-stall-card`). Make a throwaway run stall with
+3.  **Agent list** (`manual-agents`). During a real brainstorm (or review)
+    in another repo, keep the run page open on that phase:
+    - [ ] The synthesizer shows as waiting with a "started, done" count
+      while its reviewers run.
+    - [ ] Each reviewer turns from running to done within 5 s of its finish
+      being logged.
+    - [ ] Clicking a finished reviewer shows its result file (from
+      `.verk/egm/reviewers/`) or its last message.
+4.  **No Node** (`manual-no-node`). On a machine or container without Node,
+    install the plugin from the branch and run `/verk:live`:
+    - [ ] The page loads with styles and scripts.
+5.  **Stall card** (`manual-stall-card`). Make a throwaway run stall with
     reason `repeat` (a plan check that always fails the same way for three
     rounds):
-    - [ ] Within 5 s the flow view shows the stall card in red with the
+    - [ ] Within 5 s the run page shows the stall callout in red with the
       failing check id, its first error line, "3 rounds run" and the choices
       Hint and continue, More rounds and Stop.
     - [ ] After you answer in the Claude session, the card disappears within
       5 s.
-4.  **Container** (`manual-container`). Rebuild the image, run
+6.  **Container** (`manual-container`). Rebuild the image, run
     `container/run start <owner/repo>` on a throwaway repo and start a run:
     - [ ] The host dashboard lists the container's run, marked with the
-      container name, and its flow view works.
+      container name, and its run page works.
     - [ ] A container created before this version is listed as "no live
       port".
-5.  Run `/verk:live stop`.
+7.  Run `/verk:live stop`.
     - [ ] It prints `stopped`, and the page shows "server not responding".
 
 ## 11. Record

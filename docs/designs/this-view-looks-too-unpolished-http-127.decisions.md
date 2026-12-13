@@ -73,3 +73,80 @@ Choices made without the user while designing and building
 *   **Chosen:** leave them out
 *   **Source:** judgment
 *   **Why:** `web-build-fresh` already compares the output with a fresh build, and a Report-Only header gives no signal without a reporting endpoint, which the read-only server should not have.
+
+## D11: The react-ts template now ships oxlint, not ESLint. Keep it?
+*   **Phase / gate:** implement round 1, scaffolding `web/`
+*   **Options:** keep oxlint and its `lint` script; delete it like the ESLint files the design names
+*   **Chosen:** delete `.oxlintrc.json`, the `oxlint` devDependency and the `lint` and `preview` scripts
+*   **Source:** judgment
+*   **Why:** The design removes the template's linter and keeps only `dev`, `build` and `typecheck`; create-vite 9.4 swapped ESLint for oxlint, so the same rule applies. The template has no `src/vite-env.d.ts` (it uses `"types": ["vite/client"]` in `tsconfig.app.json` instead), so there was none to keep.
+
+## D12: Which TypeScript version does the template pin?
+*   **Phase / gate:** implement round 1, recording the version D9 asked for
+*   **Options:** `~7.0.2` as pinned by `npm create vite@latest` (create-vite 9.4.0); a 6.x pin
+*   **Chosen:** `~7.0.2`, unchanged from the template
+*   **Source:** repo
+*   **Why:** D9 says to use the template's pin and record it here; `tsc -b` with it type-checks the app and the Vite config without problems.
+
+## D13: Which shadcn preset does `shadcn init -t vite` use non-interactively?
+*   **Phase / gate:** implement round 1, `npx shadcn@latest init`
+*   **Options:** `nova`, `vega`, `maia`, `lyra`, `mira`, `luma`, `sera`, `rhea` (the CLI asks for one unless `-p` is given)
+*   **Chosen:** `-b base -p nova`, which writes style `base-nova`, base colour `neutral`, CSS variables and lucide icons
+*   **Source:** judgment
+*   **Why:** It is the CLI's first and plainest preset and gives exactly the Stack section's settings (Base UI, `neutral`, `cssVariables` true, blank `tailwind.config`).
+
+## D14: Keep what the shadcn CLI generated as is?
+*   **Phase / gate:** implement round 1, vendored components
+*   **Options:** keep the `cn` and `shadcn` dependencies and the files as generated; rewrite them to clsx + tailwind-merge
+*   **Chosen:** keep them; only drop an unused `import * as React` from `scroll-area.tsx`, swap the preset's Geist font for `@fontsource-variable/inter`, and replace the light and dark tokens in `index.css` with one dark-only palette
+*   **Source:** judgment
+*   **Why:** The CLI now emits `import { cn } from "cn"` and imports `shadcn/tailwind.css`, so later `shadcn add` runs keep working. The unused import fails `tsc -b` under the template's `noUnusedLocals`; Inter and dark-only are the design's choices.
+
+## D15: How is a reviewer file tied to a reviewer, given the name pattern is ambiguous?
+*   **Phase / gate:** implement round 1, `agent_list()` result files
+*   **Options:** trust the pattern's reviewer group; check the name starts with `<phase>-<reviewer>-` and the rest is `<n>[-<m>].md`
+*   **Chosen:** check the exact prefix for the entry's reviewer, after the name matches `REVIEWER_FILE_RE`
+*   **Source:** judgment
+*   **Why:** The greedy reviewer group reads `draft-egm-design-5-2.md` as reviewer `egm-design-5`, so a file with a `-2` suffix would never be found; the prefix check finds it and still lists the directory instead of building a path.
+
+## D16: How are finish order and windows compared in the pairing pass?
+*   **Phase / gate:** implement round 1, `agent_states()`
+*   **Options:** by event timestamps; by position in the event log
+*   **Chosen:** position in the log for windows, children and "finished after its last child"; timestamps only for result-file modification times
+*   **Source:** judgment
+*   **Why:** Timestamps have one-second resolution, so a synthesizer's finish and a reviewer's finish in the same second would tie; the log is append-only, so its order is exact.
+
+## D17: When is a result from a file marked as an excerpt?
+*   **Phase / gate:** implement round 1, `agent_list()` output
+*   **Options:** never (the design only names answers ending in "…"); when the file was cut at 64 KB or 4000 characters
+*   **Chosen:** when the file was cut
+*   **Source:** judgment
+*   **Why:** A cut file is as partial as a cut answer, and the page shows the same "excerpt" label for both.
+
+## D18: Which agent does the run page show when the hash names none?
+*   **Phase / gate:** implement round 1, run page agent area
+*   **Options:** an empty "select an agent" pane; the newest running or waiting agent of the step, else the newest
+*   **Chosen:** the newest running or waiting agent, else the newest; the hash still wins when it names an agent in the step
+*   **Source:** judgment
+*   **Why:** The right pane is never empty when there are agents, and it opens on what is happening now.
+
+## D19: How do Activity rows link to agents, when events carry no key?
+*   **Phase / gate:** implement round 1, ActivityCard
+*   **Options:** add keys to events on the server; match in the client by start time, type and ordinal (finishes by finish time and type)
+*   **Chosen:** match in the client
+*   **Source:** judgment
+*   **Why:** The design changes no event or ticker shape, and the key is built from the same start time, type and ordinal, so the match is exact for starts.
+
+## D20: Add a component beyond the design's list for the collapsible cards?
+*   **Phase / gate:** implement round 1, frontend components
+*   **Options:** repeat the Card + Collapsible header in Checks, Decisions and Activity; add `SectionCard.tsx`
+*   **Chosen:** add `web/src/components/SectionCard.tsx`
+*   **Source:** judgment
+*   **Why:** The three cards share the same fold header and styling; one small component keeps them identical.
+
+## D21: Which colour does the "waiting" agent state use?
+*   **Phase / gate:** implement round 1, status colours
+*   **Options:** a new hue (violet); neutral with the hourglass icon and word
+*   **Chosen:** neutral grey with an hourglass icon and the word "waiting"
+*   **Source:** judgment
+*   **Why:** The design limits colour to blue, amber, red and green; blue already means running, and the icon and word tell waiting apart.
