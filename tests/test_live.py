@@ -19,7 +19,10 @@ import time
 import unittest
 from pathlib import Path
 
-from test_verk import SCRIPT, RepoTest, sh
+# Importable both as test_live (discover -s tests) and as tests.test_live.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from test_verk import SCRIPT, RepoTest, sh  # noqa: E402
 
 SCRIPTS = SCRIPT.parent
 sys.path.insert(0, str(SCRIPTS))
@@ -420,6 +423,13 @@ class HookTest(LiveRepoTest):
         self.assertEqual(len(first["answer"]), 800)
         self.assertEqual(first["summary"], "Explore finished")
         self.assertIsNone(second["answer"])
+
+    def test_subagent_stop_without_type_writes_nothing(self):
+        for extra in ({"agent_type": ""}, {}):
+            self.hook(dict({"hook_event_name": "SubagentStop", "session_id": "s1",
+                            "cwd": str(self.repo), "agent_id": "helper-1",
+                            "last_assistant_message": "private text"}, **extra))
+        self.assertEqual(self.events("agent_finished"), [])
 
     def test_stop_hook_blocks_and_writes_turn_end(self):
         out = self.hook({"hook_event_name": "Stop", "session_id": "s1", "cwd": str(self.repo),
@@ -951,6 +961,13 @@ class ServerRoutesTest(ServerTest):
         self.assertEqual(headers["cache-control"], "no-store")
         self.assertIn("default-src 'self'", headers["content-security-policy"])
         self.assertFalse(any(k.startswith("access-control") for k in headers))
+        page = body.decode("utf-8")
+        self.assertIn("<title>verk live</title>", page)
+        for tag in re.findall(r"<script\b[^>]*>", page):
+            self.assertIn("src=", tag)
+        self.assertNotIn("http://", page)
+        self.assertNotIn("https://", page)
+        self.assertEqual(headers["content-security-policy"], CSP)
 
     def test_runs_and_run(self):
         data = self.get_json(self.port, "/api/runs")
@@ -1099,6 +1116,391 @@ class BigHandler(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         return
+
+
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+       "img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; "
+       "form-action 'none'; frame-ancestors 'none'")
+LIVE = ROOT / "scripts" / "live"
+WEB = ROOT / "web"
+
+
+class AssetRouteTest(ServerTest):
+    """The built page's files under /assets/, and nothing else."""
+
+    def setUp(self):
+        super().setUp()
+        self.port = self.start()
+
+    def raw_get(self, path, host=None):
+        # http.client sends the path as given, so '..' is not normalised away.
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.putrequest("GET", path, skip_host=True)
+            conn.putheader("Host", host or f"127.0.0.1:{self.port}")
+            conn.endheaders()
+            resp = conn.getresponse()
+            return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read()
+        finally:
+            conn.close()
+
+    def expected_type(self, name):
+        return verk_live.ASSET_TYPES[name.rsplit(".", 1)[1]]
+
+    def test_page_assets_served(self):
+        _, _, body = self.request(self.port, "/")
+        refs = re.findall(r'"(/assets/[^"]+)"', body.decode("utf-8"))
+        self.assertTrue(any(r.endswith(".js") for r in refs), refs)
+        self.assertTrue(any(r.endswith(".css") for r in refs), refs)
+        stamp = json.loads((LIVE / "build.json").read_text())
+        for path in refs + ["/" + f for f in stamp["files"]]:
+            code, headers, data = self.raw_get(path)
+            self.assertEqual(code, 200, path)
+            self.assertEqual(headers["content-type"], self.expected_type(path), path)
+            self.assertEqual(data, (LIVE / path.lstrip("/")).read_bytes())
+            self.assertEqual(headers["cache-control"], "no-store")
+            self.assertEqual(headers["content-security-policy"], CSP)
+            self.assertEqual(headers["x-content-type-options"], "nosniff")
+
+    def test_bad_paths_404(self):
+        for path in ("/assets/../verk.py", "/assets/..%2Fverk.py", "/assets/%2e%2e/verk.py",
+                     "/assets/sub/x.js", "/assets/x.exe", "/assets/missing.js",
+                     "/assets/", "/assets/..js", "/assets/%2e%2e%2fverk_live.js",
+                     "/live/index.html", "/verk.py"):
+            code, headers, _ = self.raw_get(path)
+            self.assertEqual(code, 404, path)
+            self.assertTrue(headers["content-type"].startswith("application/json"), path)
+
+    def test_asset_path_checks(self):
+        self.assertIsNone(verk_live.asset_path("/assets/a%2Fb.js"))
+        self.assertIsNone(verk_live.asset_path("/static/x.js"))
+        stamp = json.loads((LIVE / "build.json").read_text())
+        name = stamp["files"][0]
+        self.assertEqual(verk_live.asset_path("/" + name), (LIVE / name).resolve())
+
+    def test_bad_host_403(self):
+        stamp = json.loads((LIVE / "build.json").read_text())
+        code, _, _ = self.raw_get("/" + stamp["files"][0], host="evil.example")
+        self.assertEqual(code, 403)
+
+    def test_head_405(self):
+        stamp = json.loads((LIVE / "build.json").read_text())
+        code, _, _ = self.request(self.port, "/" + stamp["files"][0], method="HEAD")
+        self.assertEqual(code, 405)
+
+
+class BuildStampTest(unittest.TestCase):
+    """scripts/live/build.json matches the web/ source it was built from."""
+
+    def test_stamp_matches_source(self):
+        stamp = json.loads((LIVE / "build.json").read_text())
+        self.assertEqual(verk_live.source_hash(WEB), stamp["source_sha256"],
+                         "run `npm ci && npm run build` in web/")
+        on_disk = sorted("assets/" + p.relative_to(LIVE / "assets").as_posix()
+                         for p in (LIVE / "assets").rglob("*") if p.is_file())
+        self.assertEqual(stamp["files"], on_disk)
+        self.assertEqual(sorted(p.name for p in LIVE.iterdir() if not p.name.startswith(".")
+                                and p.name != "__pycache__"),
+                         ["assets", "build.json", "index.html"])
+
+    def test_hash_ignores_crlf_and_dot_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp) / "web"
+            for name, path in verk_live.source_files(WEB):
+                target = copy / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(path.read_bytes())
+            first = verk_live.source_hash(copy)
+            self.assertEqual(first, verk_live.source_hash(WEB))
+            main = copy / "src" / "main.tsx"
+            main.write_bytes(main.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+            self.assertEqual(verk_live.source_hash(copy), first)
+            (copy / "src" / ".DS_Store").write_bytes(b"junk")
+            (copy / ".DS_Store").write_bytes(b"junk")
+            (copy / "node_modules" / "x").mkdir(parents=True)
+            (copy / "node_modules" / "x" / "index.js").write_text("x")
+            (copy / "src" / "node_modules").mkdir()
+            (copy / "src" / "node_modules" / "y.ts").write_text("y")
+            (copy / "notes.txt").write_text("not a source file")
+            self.assertEqual(verk_live.source_hash(copy), first)
+            main.write_bytes(main.read_bytes() + b"// changed\n")
+            self.assertNotEqual(verk_live.source_hash(copy), first)
+
+    def test_write_stamp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            web = Path(tmp) / "web"
+            (web / "src").mkdir(parents=True)
+            (web / "src" / "main.tsx").write_text("x\n")
+            (web / "package.json").write_text("{}\n")
+            assets = Path(tmp) / "live" / "assets"
+            assets.mkdir(parents=True)
+            (assets / "index-b.js").write_text("b")
+            (assets / "index-a.css").write_text("a")
+            stamp = Path(tmp) / "live" / "build.json"
+            value = verk_live.write_stamp(web, assets, stamp)
+            self.assertEqual(json.loads(stamp.read_text()),
+                             {"source_sha256": value,
+                              "files": ["assets/index-a.css", "assets/index-b.js"]})
+            self.assertEqual([n for n, _ in verk_live.source_files(web)],
+                             ["package.json", "src/main.tsx"])
+
+
+class NoInnerHtmlTest(unittest.TestCase):
+    def test_no_raw_html_in_web_src(self):
+        files = [p for p in (WEB / "src").rglob("*") if p.is_file()]
+        self.assertTrue(files)
+        for path in files:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for word in ("dangerouslySetInnerHTML", "innerHTML"):
+                self.assertNotIn(word, text, str(path))
+
+
+BASE_TS = time.time() - 10_000
+
+
+def ev(kind, at, **fields):
+    """An event at BASE_TS + at seconds."""
+    return dict({"v": 1, "ts": verk_live.iso(BASE_TS + at), "session": "s1",
+                 "source": "hook" if kind.startswith("agent_") else "verk",
+                 "kind": kind, "summary": f"{kind} summary"}, **fields)
+
+
+def start(at, agent_type, parent=None, description=None, prompt="p"):
+    return ev("agent_started", at, agent_type=agent_type, parent_type=parent,
+              description=description or agent_type, prompt=prompt)
+
+
+def finish(at, agent_type, agent_id=None, answer=None):
+    return ev("agent_finished", at, agent_type=agent_type, agent_id=agent_id, answer=answer)
+
+
+def build(events, egm_dir="/nonexistent-egm"):
+    entries = verk_live.agent_pairs(events)
+    verk_live.agent_states(entries)
+    return verk_live.agent_list(entries, egm_dir)["items"]
+
+
+REVIEWERS = ["egm:egm-zoom-out", "egm:egm-design", "egm:egm-style", "egm:egm-structural",
+             "egm:egm-comprehension", "egm:egm-codebase-details", "egm:egm-inventive-catalyst"]
+SYNTH = "egm:egm-synthesizer"
+
+
+class AgentListTest(ServerTest):
+    def test_phantom_finish_dropped(self):
+        f = self.fixture(phase="review")
+        f.event("phase", ago=100, phase="review")
+        f.event("agent_started", ago=90, agent_type="Explore", parent_type=None,
+                description="look", prompt="p")
+        f.event("agent_finished", ago=80, agent_type="", agent_id="h1", answer="PRIVATE-1")
+        f.event("agent_finished", ago=70, agent_id="h2", answer="PRIVATE-2")
+        snap = f.snap()
+        (item,) = snap["agents"]["items"]
+        self.assertEqual((item["agent_type"], item["state"], item["result"]),
+                         ("Explore", "running", None))
+        self.assertEqual(snap["open_agents"], 1)
+        self.assertNotIn("agent_finished", [e["kind"] for e in snap["events"]])
+        self.assertNotIn("PRIVATE", json.dumps(snap))
+        items = verk_live.open_items(verk_live.read_events(f.repo))
+        self.assertEqual(len(items["agents"]), 1)
+        self.assertEqual(items["pairs"], {})
+
+    def test_synthesizer_waits_for_its_reviewers(self):
+        events = [ev("phase", 0, phase="brainstorm"), start(10, SYNTH)]
+        events += [start(20 + i, r, parent=SYNTH) for i, r in enumerate(REVIEWERS)]
+        events.append(finish(30, SYNTH, "s-1", "7 reviewers started"))
+
+        def by_type(items):
+            return {i["agent_type"]: i for i in items}
+        items = by_type(build(events))
+        synth = items[SYNTH]
+        self.assertEqual((synth["state"], synth["children"]), ("waiting", {"started": 7, "done": 0}))
+        self.assertEqual(synth["phase"], "brainstorm")
+        for r in REVIEWERS:
+            self.assertEqual((items[r]["state"], items[r]["parent_type"]), ("running", SYNTH))
+        for i, r in enumerate(REVIEWERS[:3]):
+            events.append(finish(40 + i, r, f"r-{i}"))
+        items = by_type(build(events))
+        self.assertEqual((items[SYNTH]["state"], items[SYNTH]["children"]),
+                         ("waiting", {"started": 7, "done": 3}))
+        for i, r in enumerate(REVIEWERS[3:]):
+            events.append(finish(50 + i, r, f"r-{i + 3}"))
+        items = by_type(build(events))
+        self.assertEqual((items[SYNTH]["state"], items[SYNTH]["children"]),
+                         ("waiting", {"started": 7, "done": 7}))
+        self.assertTrue(all(items[r]["state"] == "done" for r in REVIEWERS))
+        entries = verk_live.agent_pairs(events)
+        verk_live.agent_states(entries)
+        self.assertEqual(len(verk_live.open_items(events, entries)["agents"]), 1)
+        events.append(finish(60, SYNTH, "s-1", None))
+        items = by_type(build(events))
+        self.assertEqual(items[SYNTH]["state"], "done")
+        self.assertEqual(items[SYNTH]["result"], "7 reviewers started")
+        self.assertEqual(items[SYNTH]["finished_at"], verk_live.iso(BASE_TS + 60))
+        self.assertEqual(verk_live.open_items(events)["agents"], [])
+
+    def test_repeated_finishes_merge(self):
+        events = [ev("phase", 0, phase="review"), start(10, SYNTH, description="first"),
+                  start(11, SYNTH, description="second")]
+        answers = ["one", None, "two", None, "three", None, "final", None]
+        for i, answer in enumerate(answers):
+            events.append(finish(20 + i, SYNTH, "s-1", answer))
+        items = build(events)
+        self.assertEqual(len(items), 2)
+        first, second = items
+        self.assertEqual((first["description"], first["state"], first["result"],
+                          first["result_source"], first["uncertain"]),
+                         ("first", "done", "final", "answer", True))
+        self.assertEqual(first["finished_at"], verk_live.iso(BASE_TS + 27))
+        self.assertEqual((second["state"], second["result"]), ("running", None))
+
+    def test_finishes_without_id_never_merge(self):
+        events = [ev("phase", 0, phase="draft"), start(10, "Explore", description="a"),
+                  finish(11, "Explore", None, "first"), finish(12, "Explore", None, "stray"),
+                  start(13, "Explore", description="b"), finish(14, "Explore", None, "second")]
+        a, b = build(events)
+        self.assertEqual((a["result"], a["state"]), ("first", "done"))
+        self.assertEqual((b["result"], b["state"]), ("second", "done"))
+        # An id-less finish after a closed entry with an id closes the next start.
+        events = [start(10, "Explore", description="a"), finish(11, "Explore", "x-1", "first"),
+                  start(12, "Explore", description="b"), finish(13, "Explore", None, "second")]
+        a, b = build(events)
+        self.assertEqual((a["result"], b["result"], b["state"]), ("first", "second", "done"))
+
+    def test_uncertain_pairing(self):
+        events = [start(10, "Explore", description="a"), start(11, "Explore", description="b"),
+                  finish(12, "Explore", "e-1", "x")]
+        a, b = build(events)
+        self.assertEqual((a["uncertain"], a["state"]), (True, "done"))
+        self.assertEqual((b["uncertain"], b["state"]), (False, "running"))
+
+    def test_phase_assignment(self):
+        events = [ev("run_started", 0), start(1, "Explore", description="pre"),
+                  ev("phase", 2, phase="brainstorm"), start(3, "Explore", description="brain"),
+                  ev("phase", 4, phase="review"), start(5, "Explore", description="rev"),
+                  ev("phase", 6, phase="done"), start(7, "Explore", description="after"),
+                  ev("phase", 8, phase="stopped"), start(9, "Explore", description="stopped")]
+        self.assertEqual([(i["description"], i["phase"]) for i in build(events)],
+                         [("pre", "preflight"), ("brain", "brainstorm"), ("rev", "review"),
+                          ("after", "review"), ("stopped", "review")])
+        self.assertIsNone(build([start(1, "Explore")])[0]["phase"])
+
+    def reviewer_dir(self):
+        egm = self.root / "egm"
+        (egm / "reviewers").mkdir(parents=True, exist_ok=True)
+        return egm
+
+    def put(self, egm, name, at, text="findings"):
+        path = egm / "reviewers" / name
+        path.write_text(text, encoding="utf-8")
+        os.utime(path, (BASE_TS + at, BASE_TS + at))
+        return path
+
+    def two_runs(self):
+        return [ev("phase", 0, phase="draft"),
+                start(10, "egm:egm-design"), finish(20, "egm:egm-design", "d-1", "answer one"),
+                start(100, "egm:egm-design"), finish(110, "egm:egm-design", "d-2", None)]
+
+    def test_result_file_window(self):
+        egm = self.reviewer_dir()
+        events = self.two_runs()
+        self.put(egm, "draft-egm-design-5.md", 5, "too early")   # before the first start
+        self.put(egm, "draft-egm-design-6.md", 120, "second run")  # after the next start
+        first, second = build(events, egm)
+        self.assertEqual((first["result"], first["result_source"], first["result_file"]),
+                         ("answer one", "answer", None))
+        self.assertEqual((second["result"], second["result_source"], second["result_file"]),
+                         ("second run", "file", "draft-egm-design-6.md"))
+        self.put(egm, "draft-egm-design-5-2.md", 30, "first run")
+        self.put(egm, "draft-egm-design-7.md", 40, "later in window")
+        first, second = build(events, egm)
+        self.assertEqual((first["result"], first["result_source"], first["result_file"],
+                          first["excerpt"]),
+                         ("first run", "file", "draft-egm-design-5-2.md", False))
+        self.assertEqual(second["result_file"], "draft-egm-design-6.md")
+
+    def test_result_file_ignored_names(self):
+        egm = self.reviewer_dir()
+        events = [ev("phase", 0, phase="review"), start(10, "egm:egm-style"),
+                  finish(20, "egm:egm-style", "s-1", None), start(30, "Explore")]
+        target = self.root / "outside.md"
+        target.write_text("SYMLINKED")
+        link = egm / "reviewers" / "review-egm-style-8.md"
+        link.symlink_to(target)
+        os.utime(link, (BASE_TS + 15, BASE_TS + 15), follow_symlinks=False)
+        self.put(egm, "review-egm-style.md", 15, "no stage number")
+        self.put(egm, "notes.md", 15, "not a reviewer file")
+        self.put(egm, "draft-egm-style-5.md", 15, "other phase")
+        self.put(egm, "review-egm-design-8.md", 15, "other reviewer")
+        (egm / "reviewers" / "review-egm-style-9.md").mkdir()
+        os.utime(egm / "reviewers" / "review-egm-style-9.md", (BASE_TS + 15, BASE_TS + 15))
+        self.put(egm, "review-Explore-1.md", 35, "not an egm type")
+        style, explore = build(events, egm)
+        self.assertEqual((style["result"], style["result_source"]), (None, None))
+        self.assertEqual(explore["result"], None)
+
+    def test_result_file_redacted_and_cut(self):
+        egm = self.reviewer_dir()
+        events = [ev("phase", 0, phase="brainstorm"), start(10, "egm:egm-zoom-out", parent=SYNTH),
+                  finish(20, "egm:egm-zoom-out", "z-1", None)]
+        self.put(egm, "brainstorm-egm-zoom-out-1.md", 25,
+                 "Finding: token=hunter2 leaked. " + "word " * 1000)
+        (item,) = build(events, egm)
+        self.assertNotIn("hunter2", item["result"])
+        self.assertIn("token=[redacted]", item["result"])
+        self.assertEqual(len(item["result"]), verk_live.RESULT_MAX)
+        self.assertTrue(item["result"].endswith("\u2026"))
+        self.assertTrue(item["excerpt"])
+
+    def test_excerpt_flag(self):
+        events = [start(1, "Explore"), finish(2, "Explore", "a", "x" * 799 + "\u2026"),
+                  start(3, "Explore"), finish(4, "Explore", "b", "short answer")]
+        long_, short = build(events)
+        self.assertEqual((long_["excerpt"], long_["result_source"]), (True, "answer"))
+        self.assertEqual((short["excerpt"], short["result"]), (False, "short answer"))
+
+    def test_key_stable_when_old_events_go(self):
+        events = [start(1, "Explore", description="old"), finish(2, "Explore", "o", "x"),
+                  ev("phase", 3, phase="review"), start(4, "Explore", description="a"),
+                  start(4, "Explore", description="b"), start(5, SYNTH, description="c")]
+        full = {i["description"]: i["key"] for i in build(events)}
+        cut = {i["description"]: i["key"] for i in build(events[3:])}
+        self.assertEqual(set(cut), {"a", "b", "c"})
+        for name in cut:
+            self.assertEqual(cut[name], full[name])
+        self.assertNotEqual(full["a"], full["b"])
+        for key in full.values():
+            self.assertRegex(key, r"^[0-9a-f]{10}$")
+
+    def test_cap_at_300(self):
+        f = self.fixture(phase="implement")
+        lines = [json.dumps(ev("agent_started", i, agent_type="Explore", parent_type=None,
+                                description=f"a{i}", prompt="p")) for i in range(305)]
+        f.write(".verk/events.jsonl", "\n".join(lines) + "\n")
+        snap = f.snap()
+        agents = snap["agents"]
+        self.assertEqual((len(agents["items"]), agents["truncated"]), (300, True))
+        self.assertEqual(agents["items"][0]["description"], "a5")
+        self.assertEqual(agents["items"][-1]["description"], "a304")
+        self.assertEqual(snap["open_agents"], 305)
+        self.assertFalse(self.fixture("small").snap()["agents"]["truncated"])
+
+    def test_runs_payload_has_no_agents(self):
+        f = self.fixture(phase="brainstorm")
+        events = [ev("phase", 0, phase="brainstorm"), start(10, SYNTH),
+                  start(11, "egm:egm-design", parent=SYNTH), finish(12, SYNTH, "s-1", "waiting"),
+                  start(13, "Explore"), start(14, "Plan"), finish(15, "Plan", "p-1", "plan")]
+        f.write(".verk/events.jsonl", "".join(json.dumps(e) + "\n" for e in events))
+        f.register(self.home)
+        port = self.start()
+        run = self.get_json(port, "/api/runs")["runs"][0]
+        self.assertNotIn("agents", run)
+        snap = self.get_json(port, f"/api/runs/{f.run_id}")
+        states = [i["state"] for i in snap["agents"]["items"]]
+        self.assertEqual(states, ["waiting", "running", "running", "done"])
+        self.assertEqual(run["open_agents"], 3)
+        self.assertEqual(snap["open_agents"], 3)
+        self.assertNotIn("agents", verk_live.summary(snap))
+        self.assertNotIn("agents", verk_live.snapshot(f.repo, time.time(), agents=False))
 
 
 # ---------------------------------------------------------------- lifecycle
