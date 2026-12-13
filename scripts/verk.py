@@ -36,6 +36,20 @@ DEFAULT_RUNS = 3
 MAX_RUNS = 20
 REPEAT_LIMIT = 3
 METRIC_MISS = "metric-miss:"
+# Phases in which nobody is watching: the turn must not end without a PR or
+# a stall question.
+UNATTENDED_PHASES = ("draft", "review", "freeze", "implement", "pr")
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+STOP_REASON = (
+    "A verk run is in progress in this repo (phase: {phase}) and nobody is "
+    "watching. Don't end the turn and don't wait for the user. Answer any EGM "
+    "gate yourself as {gates} says, log the choice in {decisions}, and "
+    "continue with the step for phase '{phase}' in {skill}. If the run is "
+    "truly stuck, record it with `python3 {script} state set-stall <reason> "
+    "\"<detail>\"` and ask the stall question with AskUserQuestion. Only if "
+    "the user explicitly asked you in this conversation to stop the run, run "
+    "`python3 {script} state set phase=stopped`."
+)
 
 # Defaults for keys added in state version 2, so a v0.1.0 run can resume.
 V1_DEFAULTS = {
@@ -44,6 +58,7 @@ V1_DEFAULTS = {
     "mode": "build",
     "baseline": None,
     "harness_commit": None,
+    "session_id": None,
 }
 
 
@@ -200,6 +215,7 @@ def cmd_state(args) -> None:
             "mode": "build",
             "baseline": None,
             "harness_commit": None,
+            "session_id": None,
             "round": 1,
             "round_cap": 10,
             "repeat_count": 0,
@@ -228,6 +244,13 @@ def cmd_state(args) -> None:
         except VerkError:
             harness = None  # check-plan runs before freeze; a missing plan has no harness
         state["mode"] = "harness" if harness else "build"
+    elif action == "set-session":
+        session = args.session_id
+        if not session or session.startswith("${"):  # placeholder left unsubstituted
+            session = os.environ.get("CLAUDE_CODE_SESSION_ID")
+        if not session:
+            raise VerkError("no session id: pass one, or run inside Claude Code")
+        state["session_id"] = session
     elif action == "set-stall":
         state["stall"] = {"reason": args.reason, "detail": args.detail}
     elif action == "answer-stall":
@@ -800,6 +823,44 @@ def cmd_stall(args) -> None:
     emit(outcome)
 
 
+# ---------------------------------------------------------------- stop-hook
+
+def stop_decision(event: dict):
+    """The Stop hook's block reason, or None to let the turn end."""
+    session = event.get("session_id")
+    cwd = event.get("cwd") or os.getcwd()
+    proc = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd,
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        return None
+    path = Path(proc.stdout.strip()) / STATE_PATH
+    if not path.exists():
+        return None
+    state = json.loads(path.read_text())
+    if not session or state.get("session_id") != session:
+        return None  # another session in the same repo: never block it
+    phase = state.get("phase")
+    if phase not in UNATTENDED_PHASES or state.get("stall"):
+        return None
+    return STOP_REASON.format(
+        phase=phase,
+        gates=PLUGIN_ROOT / "skills/verk/references/gates.md",
+        skill=PLUGIN_ROOT / "skills/verk/SKILL.md",
+        script=PLUGIN_ROOT / "scripts/verk.py",
+        decisions=state.get("decisions_file") or "the decisions file",
+    )
+
+
+def cmd_stop_hook(args) -> None:
+    # A hook must never trap a session: any problem lets the turn end.
+    try:
+        reason = stop_decision(json.load(sys.stdin))
+    except Exception:  # noqa: BLE001
+        return
+    if reason:
+        print(json.dumps({"decision": "block", "reason": reason}))
+
+
 # ---------------------------------------------------------------- main
 
 def build_parser() -> argparse.ArgumentParser:
@@ -831,6 +892,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = ssub.add_parser("set")
     s.add_argument("assignment", help="phase=<value>")
     ssub.add_parser("set-freeze")
+    s = ssub.add_parser("set-session")
+    s.add_argument("session_id", nargs="?", default=None)
     s = ssub.add_parser("set-stall")
     s.add_argument("reason")
     s.add_argument("detail", nargs="?", default="")
@@ -852,6 +915,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("baseline", help="run the plan on the base code as round 0")
     p.add_argument("out", nargs="?", default=".verk/rounds/0/verify.json")
     p.set_defaults(func=cmd_baseline)
+
+    p = sub.add_parser("stop-hook", help="Stop hook: keep an unattended run going")
+    p.set_defaults(func=cmd_stop_hook)
 
     p = sub.add_parser("stall", help="update counters from a verify report")
     p.add_argument("report")

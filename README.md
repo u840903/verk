@@ -42,6 +42,8 @@ In a clone of a GitHub repo, empty or with existing code:
 
 Checks verk can't run, such as frame pacing on a real display, are listed in the PR as tasks for you. If the only thing left is a measured target verk couldn't reach, it opens a draft PR titled "Evaluation: …" with the numbers per round instead of asking you; close it if the change isn't worth it.
 
+A Stop hook keeps the session working through the unattended part: if Claude tries to end its turn before the PR or a stall question, the hook sends it back. It only acts on the session running verk. To take over, press Esc and tell Claude to stop the run.
+
 If it stalls (the same failures 3 rounds in a row, 10 rounds used, a command refused, or an EGM step failing), it asks you one question: give a hint, allow more rounds, retry, or stop. If you closed the session, open a new one in the repo and run:
 
 ```text

@@ -1,0 +1,16 @@
+{
+  "description": "Keeps an unattended verk run from ending its turn before the PR or a stall question.",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}\"/scripts/verk.py stop-hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
