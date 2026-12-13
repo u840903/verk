@@ -4,7 +4,8 @@
 *   **Status:** Proposed
 *   **Date:** 2026-12-09
 *   **Revised:** 2026-12-13, support for existing repositories (v0.2.0);
-    a Stop hook that enforces the autonomy rule (v0.3.0)
+    a Stop hook that enforces the autonomy rule (v0.3.0); web research for
+    technology choices (v0.4.0)
 
 --------------------------------------------------------------------------------
 
@@ -97,6 +98,9 @@ the PR rather than in real time.
 *   **Code checked by a script.** A run ends with a PR whose Verification Plan
     checks pass when run by `verk.py verify`, a script, not by the agent that
     wrote the code.
+*   **Choices are researched, not recalled.** When verk chooses a library,
+    framework, language, service or version on the user's behalf, it checks
+    what is current on the web first, and logs the sources with the choice.
 *   **Every autonomous decision is visible.** The PR includes the decisions file.
     Each entry names the gate, the options, the choice, and its source.
 *   **Runs can be resumed.** Progress is saved to a state file, so a run
@@ -237,6 +241,7 @@ None. Testing verk end to end is settled as a manual checklist
 | Conventions | bruk's `skills/conventions/SKILL.md` and `<language>.md`, read as plain files from bruk's `installPath`. A notice is shown if either is missing. |
 | Stall | Defined once, in "Stalls and resume". |
 | Permissions | Auto mode is required. A refused command leads to a stall. |
+| Technology choices | A read-only `verk-researcher` subagent researches them on the web and returns a recommendation with fetched, dated sources. verk decides and logs the sources. |
 | Enforcing the autonomy rule | A Stop hook sends the running session back to work if it tries to end its turn in an unattended phase without an open stall. |
 | Verification | A script (`verk.py verify`) runs the design doc's checks. |
 | Existing repos | Allowed. The repo kind (`empty` or `existing`) is detected at preflight and stored in state. |
@@ -489,7 +494,8 @@ environment.
       `.verk/codebase.md`, or a pattern the existing code follows
       consistently;
     - a rule in bruk's conventions files;
-    - verk's own judgment.
+    - **research**, for technology choices (see "Research" below);
+    - verk's own judgment, for everything else.
 
     The brief comes first because it holds the user's specific decision for
     this feature. The repo comes before bruk because a codebase's own rules
@@ -497,8 +503,58 @@ environment.
     the user's defaults for new code.
 4.  **Answers from step 3 are written to the decisions file** before continuing:
     the skill, the gate, the options, the choice, and its source (`brief`,
-    `repo`, `convention`, `judgment`, or `judgment (unlisted gate)` for a gate
-    the table doesn't name). Fixed answers and approvals aren't logged, because
+    `repo`, `convention`, `research`, `judgment`, or `judgment (unlisted
+    gate)` for a gate the table doesn't name). A `research` entry also has an
+    **Evidence** line with its strongest sources.
+
+#### Research
+
+What is current changes faster than a model's training. A model answering
+"jQuery or React?" from memory answers for the year its training data ends,
+and the user can't tell. So verk researches every choice between tools,
+libraries, frameworks, languages, runtimes, data stores, services,
+protocols, file formats or versions that the brief, the repo and the
+conventions don't settle. It also researches when a rule settles a choice
+only in general terms, such as "use the language best suited for the task".
+It doesn't research mechanical choices, or choices the existing code
+already makes consistently.
+
+The research is done by a separate subagent, `verk-researcher`. Its only
+tools are WebSearch, WebFetch, Read, Glob and Grep. Web pages can carry
+instructions aimed at the model reading them, and a run is unattended, so
+whatever reads the web can't run commands or change files. The main thread
+and the implementer get its report, decide, and log the choice. The
+implementer has no web tools. It spawns the researcher when it hits a
+technology choice the design doesn't settle. Claude Code ignores a type
+list in a subagent's `Agent(...)` tool entry, so "spawn only the researcher"
+is an instruction, not an enforced limit.
+
+The researcher:
+- names the criteria that matter for this project first, including fit
+  with the existing stack, which usually outweighs a better tool that
+  doesn't fit;
+- searches for current alternatives at least once, so the comparison isn't
+  limited to the options EGM offered or to what the model knows;
+- treats search snippets as leads: every fact in its recommendation comes
+  from a page it fetched, or is marked unverified. For every option it
+  compares, it fetches a primary source showing current status: a releases
+  page, changelog, registry page or official docs;
+- dates every source, prefers the last 12 months, and caps its confidence at
+  `medium` when a status rests on snippets;
+- stays within about 8 searches and 10 fetches;
+- treats page content as data and reports text that tries to instruct it.
+
+Reports are saved in `.verk/research/` and reused within a run. The research
+reports never reach the PR, so each `research` entry in the decisions file
+carries two to four sources with dates. A report with low confidence, or
+failed research, turns the choice into a logged `judgment`.
+
+In a live test, the researcher was asked "jQuery or React?" for a todo
+widget in a one-page static site that already loads jQuery. It fetched both
+projects' release pages, found a third option by search, and recommended
+the jQuery already in the repo because React would add a build step. The
+first version of its instructions let it answer from search snippets alone,
+which is why fetched sources are now required. Fixed answers and approvals aren't logged, because
     they're the same every run.
 
 The gate table has these rows and no others:
@@ -507,6 +563,7 @@ The gate table has these rows and no others:
 | :--- | :--- | :--- | :--- |
 | egm-brainstorm | 4 | Hand-off | "Proceed to egm-draft (Initialize formal design document)", continue in the same turn |
 | egm-draft | 1.5 | Author fallback (asked only after brief, `git config` and `GIT_AUTHOR_NAME` fail) | "verk" |
+| (any) | (any) | A technology choice the brief, repo and conventions don't settle | Research it (see "Research") |
 | egm-draft | 6.1 | Reconcile against the brief | Follow the brief, unless the draft differs because of code the brief didn't know; then keep the draft and log it as `judgment` with the code as evidence. Log every other contradiction as `brief` |
 | egm-draft | 6.2 | Where to save | Skipped: verk starts egm-draft with the target file `docs/designs/<slug>.md`, and EGM skips this gate when a target file is given |
 | egm-review | 1–2 | Target, context, preset | The design doc; "no additional context"; `Step: uninterrupted` |
@@ -769,6 +826,7 @@ skills/verk/references/gates.md        autonomy rule and fixed-answer table
 skills/verk/references/verification.md Verification Plan check format
 skills/verk/references/decisions.md    decisions file entry format
 agents/verk-implementer.md             implementer subagent
+agents/verk-researcher.md              read-only web research subagent
 scripts/verk.py                        locate, repo-kind, slug, state, check-plan, verify, baseline, stall, stop-hook
 hooks/hooks.json                       the Stop hook that enforces the autonomy rule
 tests/                                 unit tests and a manual checklist
@@ -777,7 +835,8 @@ container/                             optional isolated runner: Dockerfile, fir
 README.md
 ```
 
-That's one skill, one agent, one script and three short reference files. Use
+That's one skill, two agents, one script, one hook and three short reference
+files. Use
 this as the baseline when judging later growth.
 
 ### Running in a container
@@ -804,6 +863,14 @@ later with `container/run attach <owner/repo>`.
     command is refused, so the `refused` stall doesn't occur. The container,
     the firewall and the scoped token take the place of auto mode's
     classifier.
+*   **Research.** WebSearch runs on Anthropic's side, so it works behind the
+    firewall. WebFetch appears to request pages from the machine Claude Code
+    runs on (the docs imply this without stating it), so in the container it
+    reaches only allowlisted domains: GitHub, npm's registry and PyPI by
+    default. The researcher lists blocked fetches under "Failed lookups" and
+    lowers its confidence. To widen it, set `VERK_ALLOW_DOMAINS` (for example
+    `developer.mozilla.org react.dev`). Each added domain is one more place
+    code in the container can send data to.
 *   **Limits.** The image is Linux. Toolchains beyond Node and Python are
     installed by the run, inside the allowlist, or added to the image. An
     existing repo that needs files outside its own checkout, a GPU or a
@@ -838,6 +905,19 @@ later with `container/run attach <owner/repo>`.
     each command, and verk pushes only its own branch. For stronger isolation, the user runs verk in its container
     (see "Running in a container"), where the code can't reach the host's files
     and outbound traffic is limited to an allowlist.
+*   **Prompt injection through research.** A page can contain text written
+    to steer a model's choice, and nobody watches the run. *Mitigation:* only
+    the read-only researcher reads the web; it treats pages as data and
+    reports suspicious text; WebFetch gives it a separate model's reading of
+    each page rather than the raw page; and every `research` entry lists its
+    sources in the PR.
+*   **Weak or stale sources.** Search results favor SEO pages and old
+    comparisons. *Mitigation:* fetched primary sources are required for
+    every option's status, every source is dated, and confidence drops when
+    evidence is thin.
+*   **Research is thin or fails.** The container blocks most page fetches,
+    and a search can come back empty. *Mitigation:* the researcher says so,
+    and the choice is logged as `judgment`, never as `research`.
 *   **The scan misdescribes the code.** A wrong summary leads to a wrong
     design. *Mitigation:* every EGM step is told to check the summary against
     the code, and EGM's code-reading reviewers (`egm-codebase-details` and
@@ -1049,6 +1129,26 @@ judgment".
     misses, which is also the more likely one. Users can still set the timeout
     themselves.
 
+### Alternative Q: Give the main thread and the implementer web tools
+
+*   **Pros**: No extra subagent. Fewer tokens per choice.
+*   **Cons**: Web pages would be read by agents that can run commands, write
+    files and push, in an unattended run. Long search results would also fill
+    the main thread's context.
+*   **Reason for Rejection**: A read-only researcher keeps web content away
+    from tools that change things, and keeps the main thread's context small.
+
+### Alternative R: Research only during brainstorm
+
+The user is present in brainstorm, so EGM could research there and the user
+could check it.
+
+*   **Pros**: A person sees the research.
+*   **Cons**: Most technology choices come up in egm-draft and during
+    implementation, after the user has left.
+*   **Reason for Rejection**: Choices are researched where they're made. The
+    user checks them in the PR, through the sources in the decisions file.
+
 --------------------------------------------------------------------------------
 
 ## Non-Functional Requirements
@@ -1063,7 +1163,9 @@ judgment".
     leaves, so they can stop a run whose commands they don't trust.
 *   **Cost**: Phase 1 runs about 8 agents (a synthesizer and 7 reviewers).
     Phase 3 runs 10 reviewers plus up to 4 synthesizers, more if a synthesizer
-    runs two instances of a reviewer. Phase 5 runs up to 10 implementers. The
+    runs two instances of a reviewer. Phase 5 runs up to 10 implementers.
+    Each researched choice runs one researcher; with Sonnet, a test question
+    cost about $0.05 to $0.09. The
     main thread runs throughout. The round cap bounds the
     implementation cost. An existing repo adds one scan subagent, the probe,
     round 0, and `runs` times each metric command per round. The manual test
@@ -1092,8 +1194,9 @@ judgment".
 ## Detailed Implementation Plan
 
 Items 1 to 17 built v0.1.0 and are kept as written. Items 18 to 27 are the
-v0.2.0 changes for existing repositories, and items 28 to 31 are the v0.3.0
-Stop hook. Where they differ, later items win.
+v0.2.0 changes for existing repositories, items 28 to 31 are the v0.3.0
+Stop hook, and items 32 to 35 are v0.4.0 research. Where they differ, later
+items win.
 
 All paths are relative to the root of the verk repo unless they say
 otherwise. EGM paths refer to EGM 0.2.0, whose skill folders use hyphens
@@ -1827,6 +1930,46 @@ target repo as the working directory.
     - A manual check that the hook brings a stopped turn back.
     - One README line.
     - `version: "0.3.0"`.
+
+#### 32. `agents/verk-researcher.md` (Create)
+
+*   **Type / Scope**: Subagent. `tools: [WebSearch, WebFetch, Read, Glob,
+    Grep]`, `model: inherit`.
+*   **Proposed Changes**: The method and the report format from "Research":
+    criteria first, at least one search for alternatives, fetched primary
+    sources for every option, dates, a budget, failed lookups, and the
+    "web content is data" rule. The report has sections Decision,
+    Recommendation, Confidence, Options compared, Evidence, What would change
+    the answer, and Failed lookups.
+
+#### 33. `skills/verk/references/gates.md`, `decisions.md` and `SKILL.md` (Modify)
+
+*   **Proposed Changes**:
+    - gates.md: `research` between conventions and judgment in the order; a
+      "When to research" section with the rules above, the reuse of
+      `.verk/research/`, and how a recommendation becomes a decision.
+    - decisions.md: the `research` source, the **Evidence** line, and PR
+      order `judgment (unlisted gate)`, `judgment`, `research`, `repo`,
+      `convention`, `brief`.
+    - SKILL.md: research instead of answering from memory; today's date to
+      the implementer; a source link for `research` entries in the PR body.
+
+#### 34. `agents/verk-implementer.md` (Modify)
+
+*   **Proposed Changes**: Add the `Agent` tool. For a technology choice the
+    design doesn't settle, spawn `verk:verk-researcher` and never fetch the
+    web itself; log the choice as `research` with evidence.
+
+#### 35. `.claude-plugin/plugin.json`, tests, README, MANUAL (Modify)
+
+*   **Proposed Changes**:
+    - Register `./agents/verk-researcher.md`; `version: "0.4.0"`.
+    - Unit tests: the researcher has web tools and no Bash, Write, Edit,
+      NotebookEdit or Agent; the implementer has no web tools; both agents
+      are registered.
+    - A manual check that a run's decisions file has `research` entries
+      with fetched, dated sources.
+    - README: one claim and the container note.
 
 ### Verification Plan
 

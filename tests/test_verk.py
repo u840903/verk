@@ -623,6 +623,30 @@ class StopHookTest(RepoTest):
         self.assertEqual(self.state()["session_id"], "env-id")
 
 
+class AgentDefinitionTest(unittest.TestCase):
+    """The researcher reads the web, so it must not be able to change anything."""
+
+    ROOT = SCRIPT.parent.parent
+
+    def tools(self, name):
+        text = (self.ROOT / "agents" / f"{name}.md").read_text()
+        line = next(l for l in text.split("---")[1].splitlines() if l.startswith("tools:"))
+        return {t.strip() for t in line.split(":", 1)[1].strip(" []").split(",")}
+
+    def test_researcher_is_read_only(self):
+        tools = self.tools("verk-researcher")
+        self.assertTrue({"WebSearch", "WebFetch"} <= tools)
+        self.assertFalse(tools & {"Bash", "Write", "Edit", "NotebookEdit", "Agent"})
+
+    def test_implementer_has_no_web_tools(self):
+        self.assertFalse(self.tools("verk-implementer") & {"WebSearch", "WebFetch"})
+
+    def test_both_agents_registered(self):
+        manifest = json.loads((self.ROOT / ".claude-plugin/plugin.json").read_text())
+        self.assertEqual(sorted(manifest["agents"]),
+                         ["./agents/verk-implementer.md", "./agents/verk-researcher.md"])
+
+
 class StallTest(RepoTest):
     def setUp(self):
         super().setUp()

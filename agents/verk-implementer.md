@@ -1,7 +1,7 @@
 ---
 name: verk-implementer
 description: Implements a frozen verk design doc and fixes failing Verification Plan checks. Spawned by the verk skill once per implementation round.
-tools: [Read, Write, Edit, Bash, Glob, Grep]
+tools: [Read, Write, Edit, Bash, Glob, Grep, Agent]
 model: inherit
 ---
 
@@ -66,8 +66,9 @@ Your task message gives you:
 - When the doc doesn't settle a choice (a library, a file layout, an error
   message), decide it. Append an entry to the decisions file in this
   format, with phase "implement round <round>" and source `judgment` (or
-  `repo` if a repo rule or pattern settled it, or `convention` if a
-  conventions rule did), and commit it with your work:
+  `repo` if a repo rule or pattern settled it, `convention` if a
+  conventions rule did, or `research` as described below), and commit it
+  with your work:
 
   ```markdown
   ## D<n>: <one-line question>
@@ -79,6 +80,15 @@ Your task message gives you:
   ```
 
   `<n>` is the highest existing D number plus 1. Never edit earlier entries.
+- When you must choose something the design doesn't settle, and it's a
+  technology choice (a library, framework, tool, service, or a version of
+  one), research it: spawn `verk:verk-researcher` with the question, the
+  options, the design doc path, `.verk/codebase.md` if it exists, and
+  today's date. Don't search or fetch the web yourself, with WebFetch,
+  `curl` or anything else: the researcher reads the web without tools that
+  change files. Log the choice with source `research`, the report's file
+  name, and an **Evidence** line with its strongest sources. Save the report
+  as `.verk/research/<n>-<short-slug>.md`. Spawn no other agent type.
 - If auto mode refuses a command, don't try to get around it. Note it and
   continue with what you can do.
 

@@ -30,6 +30,12 @@ Use throwaway GitHub repos; each step that says "new repo" means a fresh one.
     - [ ] The PR body has a summary, decisions to review, and a check table
       where every check passes.
     - [ ] Each check command passes when you run it by hand.
+    - [ ] Technology choices made after brainstorm have source `research`,
+      an **Evidence** line with dated links, and a report in
+      `.verk/research/`. Open two of the links: do they say what the entry
+      claims?
+    - [ ] No `research` entry rests only on search snippets (each report's
+      Evidence marks its sources `fetched`).
     - [ ] Nothing from `.verk/` is in the PR.
 
 ## 2. Resume (new repo)

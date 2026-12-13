@@ -23,8 +23,9 @@ Choices made without the user while designing and building
 *   **Phase / gate:** <skill and step, or "implement round <round>">, <gate name>
 *   **Options:** <a>; <b>; <c>
 *   **Chosen:** <option>
-*   **Source:** brief: "<quote>" | repo: "<file>: <rule>" | repo: pattern in <paths> | convention: "<file>: <rule>" | judgment | judgment (unlisted gate)
+*   **Source:** brief: "<quote>" | repo: "<file>: <rule>" | repo: pattern in <paths> | convention: "<file>: <rule>" | research: <report file name> | judgment | judgment (unlisted gate)
 *   **Why:** <one or two sentences>
+*   **Evidence:** <only for research: two to four sources as "[title](URL), <date>", separated by semicolons>
 ```
 
 ## Rules
@@ -33,4 +34,8 @@ Choices made without the user while designing and building
 - Append entries; never edit or delete earlier ones.
 - Log a decision before acting on it.
 - In the PR body, entries are ordered by source: `judgment (unlisted gate)`,
-  `judgment`, `repo`, `convention`, `brief`, with ties broken by D number.
+  `judgment`, `research`, `repo`, `convention`, `brief`, with ties broken by
+  D number.
+- A `research` entry always has an **Evidence** line. The research report
+  itself stays in `.verk/research/`, which never reaches the PR, so the
+  entry must carry the sources the user needs to check the choice.
