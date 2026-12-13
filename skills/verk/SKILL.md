@@ -213,6 +213,9 @@ before you answer any EGM gate. In short:
   phases without an open stall, it sends you back with a reminder. Follow
   it; don't argue with it.
 - Never call AskUserQuestion except in step 10.
+- Research technology choices instead of answering them from memory, as
+  `gates.md` says under "When to research". Today's date for the
+  researcher is the date in your context.
 - At the start of each phase, re-read `.verk/state.json` and the decisions
   file from disk (and `.verk/codebase.md` in an existing repo). Don't rely on what remains in the conversation.
 
@@ -288,7 +291,8 @@ production code (through the implementer).
   - in an existing repo, the absolute path of `.verk/codebase.md`;
   - the path `.verk/rounds/<n-1>/verify.json`, if it exists (in round 1 of
     an existing repo, `.verk/rounds/0/verify.json`, the baseline);
-  - the hints, if any.
+  - the hints, if any;
+  - today's date, for any research it needs.
 - If the implementer's last line `refused:` lists commands, run
   `V state set-stall refused "<commands>"` and go to step 10.
 - If `git status --porcelain` prints anything, spawn the implementer once more
@@ -349,9 +353,10 @@ Record the answer with `V state answer-stall hint "<text>"`,
       branch with no test ids (they couldn't block the run), and the test
       ids that already failed there.
   3.  `## Decisions to review`: the entries from the decisions file, ordered
-      by source (`judgment (unlisted gate)`, `judgment`, `repo`,
+      by source (`judgment (unlisted gate)`, `judgment`, `research`, `repo`,
       `convention`, `brief`) and then by D number. Give each as one line with
       its question and choice, linking to the decisions file for the rest.
+      For `research` entries, add the strongest source's link.
   4.  `## Checks`: a table of every check in the last `verify.json`, with
       pass or fail; manual checks are left out here. In an existing repo, add
       a "Base" column from round 0. For metric checks, show the baseline

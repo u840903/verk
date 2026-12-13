@@ -40,6 +40,8 @@ In a clone of a GitHub repo, empty or with existing code:
 4. **Unattended.** verk drafts `docs/designs/<slug>.md`, runs EGM's review and applies one round of fixes, then implements the design on `verk/<slug>`, one round at a time, until every check passes. In an existing repo it first records which checks pass on the base code and measures any target there.
 5. **Pull request.** You come back to a PR with the design, its decisions file (`docs/designs/<slug>.decisions.md`), the code and the tests. In an existing repo the check table shows the base branch next to the result.
 
+When verk has to choose a library, framework, language, service or version for you, it doesn't answer from memory. A read-only research agent checks what is current on the web, opening release pages and docs, not just search results. verk then decides, and the decisions file lists the dated sources for each choice so you can check them in the PR.
+
 Checks verk can't run, such as frame pacing on a real display, are listed in the PR as tasks for you. If the only thing left is a measured target verk couldn't reach, it opens a draft PR titled "Evaluation: …" with the numbers per round instead of asking you; close it if the change isn't worth it.
 
 A Stop hook keeps the session working through the unattended part: if Claude tries to end its turn before the PR or a stall question, the hook sends it back. It only acts on the session running verk. To take over, press Esc and tell Claude to stop the run.
@@ -72,7 +74,7 @@ container/run start u840903/my-repo
 
 You land in Claude inside `tmux`. Run `/verk <prompt>` and answer brainstorm. Detach with `Ctrl-b d` and walk away. Come back with `container/run attach u840903/my-repo`, and delete the container with `container/run rm u840903/my-repo` once the PR is open.
 
-To allow more domains (another package registry, say), set `VERK_ALLOW_DOMAINS="example.org other.example"` before `start`. The image is Linux, so builds that need macOS won't work. Neither will a repo that depends on files outside its own checkout (such as `file:../other` in `package.json`), or checks that need a GPU or a display; preflight shows this before you leave.
+To allow more domains (another package registry, say), set `VERK_ALLOW_DOMAINS="example.org other.example"` before `start`. The image is Linux, so builds that need macOS won't work. Web search works there, but fetching pages is limited to the allowlist, so research is thinner; add documentation sites to `VERK_ALLOW_DOMAINS` if it matters. Neither will a repo that depends on files outside its own checkout (such as `file:../other` in `package.json`), or checks that need a GPU or a display; preflight shows this before you leave.
 
 ### Undoing a run
 
