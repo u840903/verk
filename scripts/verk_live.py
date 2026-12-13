@@ -1293,7 +1293,9 @@ def write_stamp(web_dir=None, assets_dir=None, stamp=None) -> str:
     the source hash. `npm run build` calls this after `vite build`."""
     value = source_hash(web_dir or WEB)
     body = {"source_sha256": value, "files": built_files(assets_dir)}
-    atomic_write(Path(stamp or STAMP), json.dumps(body, indent=2, sort_keys=True) + "\n")
+    path = Path(stamp or STAMP)
+    atomic_write(path, json.dumps(body, indent=2, sort_keys=True) + "\n")
+    os.chmod(path, 0o644)
     return value
 
 
