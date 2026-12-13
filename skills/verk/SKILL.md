@@ -1,7 +1,7 @@
 ---
 name: verk
 description: Takes a feature idea to a pull request with passing checks, using EGM. The user answers egm-brainstorm's questions; verk then drafts, reviews and implements without asking anything, and opens a PR with a log of its decisions. Works in empty repos and existing codebases, keeping existing checks passing and measuring targets against a baseline. Use when the user runs /verk or asks to "use verk" on a repo.
-argument-hint: "<feature prompt> | resume"
+argument-hint: "<feature prompt> | resume | live"
 ---
 
 # verk
@@ -32,6 +32,8 @@ References, read when the steps say so:
 ## 1. Arguments
 
 - If the argument is `resume`, go to step 12.
+- If the argument is `live` (or `live stop`), do what `/verk:live` does: run
+  `V live` (or `V live stop`) and give the URL it prints, then end.
 - Anything else is the feature prompt.
 - If there is no argument, ask the user for the feature prompt.
 
@@ -87,6 +89,9 @@ Then set up the run:
 - Run `V state init --slug <slug> --kind <kind> --base-branch <b> --egm-root
   <egm root> --egm-version <egm version>`, adding `--conventions <dir>` if you
   found one.
+- Run `V state set-session "${CLAUDE_SESSION_ID}"`, so the live view knows
+  this run's session from the start. If it fails, continue: step 4 records
+  the session again.
 - **Existing repo:** do the scan and the probe (step 2a) before going on.
 
 **General rules for steps 4 to 11:**
@@ -323,6 +328,9 @@ its reason:
   `first_error_line` (from the last `verify.json`) and the rounds run.
 - For other reasons, it shows `stall.detail`.
 
+`STALL_CHOICES` in `scripts/verk_live.py` mirrors this table for the live
+view's stall card; a test keeps the two equal, so change both together.
+
 Record the answer with `V state answer-stall hint "<text>"`,
 `V state answer-stall more`, `V state answer-stall retry` or
 `V state answer-stall stop`.
@@ -341,7 +349,8 @@ Record the answer with `V state answer-stall hint "<text>"`,
   `target`. Decide this from state, not from memory, so a resumed run gets it
   right.
 - Run `gh pr view verk/<slug> --json state,url`. If it shows `"state": "OPEN"`,
-  run `V state set phase=done`, give the URL, and end.
+  run `V state set-pr <url>`, then `V state set phase=done`, give the URL,
+  and end.
 - Run `git push -u origin verk/<slug>`.
 - Write `.verk/pr_body.md` with these parts, leaving out any marked "if any"
   that has nothing to show:
@@ -374,6 +383,7 @@ Record the answer with `V state answer-stall hint "<text>"`,
 - Run `gh pr create --base <base_branch> --head verk/<slug> --title "<the
   design doc's H1>" --body-file .verk/pr_body.md`. For an evaluation PR, add
   `--draft` and use the title "Evaluation: <the design doc's H1>".
+- Run `V state set-pr <the PR URL>`.
 - Run `V state set phase=done`. End with the PR URL as your last line.
 
 ## 12. Resume

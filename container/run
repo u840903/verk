@@ -27,6 +27,8 @@ attach() {
   name=$(name_for "$repo")
   docker start "$name" >/dev/null
   docker exec -u root "$name" init-firewall
+  # The live view server; verk.py live reuses one that is already running.
+  docker exec -d "$name" python3 /opt/verk/scripts/verk.py live
   docker exec -it -w "/home/node/work/${repo#*/}" "$name" \
     tmux new-session -A -s verk \
     "claude --plugin-dir /opt/verk --permission-mode bypassPermissions"
@@ -48,7 +50,10 @@ case "${1:-}" in
     export GIT_COMMITTER_NAME=$GIT_AUTHOR_NAME GIT_COMMITTER_EMAIL=$GIT_AUTHOR_EMAIL
     # -e NAME (without =value) copies the value from this shell, so the
     # tokens don't appear in the process list.
+    # -p 127.0.0.1::7319 publishes the live view on a free port of this
+    # machine's loopback only; the host's `verk.py live` finds it.
     docker run -d --name "$name" --cap-add NET_ADMIN --cap-add NET_RAW \
+      -p 127.0.0.1::7319 \
       -e GH_TOKEN -e CLAUDE_CODE_OAUTH_TOKEN -e VERK_ALLOW_DOMAINS \
       -e GIT_AUTHOR_NAME -e GIT_AUTHOR_EMAIL -e GIT_COMMITTER_NAME -e GIT_COMMITTER_EMAIL \
       "$IMAGE" >/dev/null
