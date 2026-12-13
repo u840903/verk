@@ -235,3 +235,52 @@ Choices made without the user while designing and building
 *   **Chosen:** report an `errors` entry, no cache
 *   **Source:** judgment
 *   **Why:** state and verify files are now written atomically and torn event lines are skipped, so a cache would only hide real corruption.
+
+## D34: Which characters count as "base64" in redact()?
+*   **Phase / gate:** implement round 1, redaction regex for long secret-like runs
+*   **Options:** standard alphabet `A-Za-z0-9+/` (with `=` padding); URL-safe alphabet with `-` and `_` added
+*   **Chosen:** standard alphabet only, runs of 32 or more with at least one digit and one letter, 40-character lowercase hex exempt
+*   **Source:** judgment
+*   **Why:** Adding `-` and `_` would mask ordinary slugs, branch names and test ids in prompts and error lines; the named token patterns (`ghp_`, `sk-ant-`, `xox?-`, `AKIA`, `token=`) already cover the common URL-safe secrets.
+
+## D35: What is the length limit of `first_error_line` in events and the stall card?
+*   **Phase / gate:** implement round 1, event field limits
+*   **Options:** no limit (only the 4096-byte line cap); 160 like the summary; 300
+*   **Chosen:** 300 characters, `…` included
+*   **Source:** judgment
+*   **Why:** The design lists limits for the other free-text fields but not this one; 300 keeps a typical compiler or assertion line whole while leaving room for the rest of the event.
+
+## D36: How do the stopped column and column 00 of an empty repo look?
+*   **Phase / gate:** implement round 1, column rules
+*   **Options:** stopped column `in_progress` with `stopped: true`; stopped column `failed`; column 00 always `na` in an empty repo; `na` except while it is the current column
+*   **Chosen:** the stopped column keeps `look: in_progress` with `stopped: true` (the page draws it grey as "stopped here"), and column 00 is `na` in an empty repo except while the run is in preflight
+*   **Source:** judgment
+*   **Why:** "Missing data never shows as failed" rules out `failed` for a run the user stopped; a preflight that is running in an empty repo is still the current step, so hiding it as `na` would leave no column in progress.
+
+## D37: What does the snapshot's `stall` hold for a `target` stall?
+*   **Phase / gate:** implement round 1, stall card
+*   **Options:** a card with no choices; null, with `evaluation: true` carrying the fact
+*   **Chosen:** null
+*   **Source:** judgment
+*   **Why:** No question is asked for `target`, and CUJ 5 says such a run shows an "Evaluation PR" badge and no alarm; an empty stall card would be drawn in the alarm colour.
+
+## D38: What extra fields does the snapshot carry for the ticker and header?
+*   **Phase / gate:** implement round 1, snapshot shape
+*   **Options:** only the fields the design lists; add `open_agents`, `open_verify` and, on each `agent_started` event, `open`, `answer`, `answer_uncertain` and `finished_ts`
+*   **Chosen:** add them
+*   **Source:** judgment
+*   **Why:** The page must show "running N min" for open agents and "probably answered:" with the paired answer; computing the pairing once in Python keeps open_items() the single place for that rule.
+
+## D39: What happens to an unreadable `state.json`, and to a container reply that is too big or not JSON?
+*   **Phase / gate:** implement round 1, error handling in the reader
+*   **Options:** broken state shown as `missing`; shown with an `errors` entry and the other facts empty. Bad container reply: dropped silently; container listed as `unreachable`
+*   **Chosen:** a broken state file gives an `errors` entry and the run keeps its index entry (status from an empty state, never `missing`); a bad container reply lists that container as `unreachable`
+*   **Source:** judgment
+*   **Why:** `missing` means the file is gone, which would hide real corruption (D33); and a footer line for a container whose reply was dropped tells the owner why its runs aren't listed.
+
+## D40: Does the server remove `~/.verk/live.json` when it stops?
+*   **Phase / gate:** implement round 1, lifecycle
+*   **Options:** delete it on exit; leave it
+*   **Chosen:** leave it
+*   **Source:** judgment
+*   **Why:** `live stop` and the reuse check already confirm the pid through the health endpoint, so a stale file is harmless, and deleting it on exit could race with a new server that just wrote it.
