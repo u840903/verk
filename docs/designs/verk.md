@@ -814,7 +814,35 @@ check.
 - the last fingerprints and the test count;
 - any open stall, and the user's hints.
 
-Only `scripts/verk.py` writes it.
+Only `scripts/verk.py` writes it, by atomic replace. The current format is
+version 3 (verk 0.5.0, added for the
+[live view](build-the-live-view-described-in-users-u.md)). Its keys:
+
+| Key | Meaning |
+| :--- | :--- |
+| `version` | 3; `load_state` backfills older files and the next save upgrades them |
+| `phase` | `preflight`, `brainstorm`, `draft`, `review`, `freeze`, `implement`, `pr`, `done` or `stopped` |
+| `slug`, `branch`, `base_branch` | the run's slug, `verk/<slug>`, and the PR's base |
+| `kind` | `empty` or `existing` |
+| `egm` | `{root, version}` of the EGM install |
+| `conventions` | the conventions directory, or null |
+| `design_doc`, `decisions_file` | `docs/designs/<slug>.md` and `docs/designs/<slug>.decisions.md` |
+| `freeze_commit`, `round_commit`, `harness_commit` | commits recorded at freeze, after each round, and after the harness round |
+| `mode` | `harness` or `build` |
+| `baseline` | round 0's `{checks, metrics}`, or null |
+| `session_id` | the session running the unattended phases |
+| `round`, `round_cap`, `repeat_count` | round counters |
+| `last_fingerprints`, `test_count` | stall detection inputs |
+| `stall` | `{reason, detail}` or null |
+| `hints` | the user's hints |
+| `run_id` | 12 hex characters, set at init (or on `set-session` for an older run) |
+| `started_at`, `updated_at`, `finished_at` | ISO 8601 UTC; `updated_at` is set on every save, `finished_at` when the phase becomes `done` or `stopped` |
+| `pr_url` | set by `state set-pr` |
+
+`state init` archives an earlier run's `.verk/` entries into
+`.verk/old/<UTC stamp>/`, records the session from `CLAUDE_CODE_SESSION_ID`
+if set, registers the run in `~/.verk/runs/<run_id>.json` and starts
+`.verk/events.jsonl`, the event log the live view reads.
 
 ### Plugin layout (the v1 footprint)
 
@@ -827,8 +855,11 @@ skills/verk/references/verification.md Verification Plan check format
 skills/verk/references/decisions.md    decisions file entry format
 agents/verk-implementer.md             implementer subagent
 agents/verk-researcher.md              read-only web research subagent
-scripts/verk.py                        locate, repo-kind, slug, state, check-plan, verify, baseline, stall, stop-hook
-hooks/hooks.json                       the Stop hook that enforces the autonomy rule
+scripts/verk.py                        locate, repo-kind, slug, state, check-plan, verify, baseline, stall, stop-hook, hook, live
+scripts/verk_live.py                   the live view's snapshot and HTTP server (imported only by `verk.py live`)
+scripts/live/index.html                the live view page
+skills/live/SKILL.md                   /verk:live, starts or stops the live view
+hooks/hooks.json                       the Stop hook that enforces the autonomy rule, plus PreToolUse(Agent|Task) and SubagentStop hooks that log subagents for the live view
 tests/                                 unit tests and a manual checklist
 docs/designs/verk.md                   this design
 container/                             optional isolated runner: Dockerfile, firewall, run script
@@ -871,6 +902,14 @@ later with `container/run attach <owner/repo>`.
     lowers its confidence. To widen it, set `VERK_ALLOW_DOMAINS` (for example
     `developer.mozilla.org react.dev`). Each added domain is one more place
     code in the container can send data to.
+*   **Live view.** `start` publishes the container's port 7319 on a free port
+    of the host's loopback (`-p 127.0.0.1::7319`), and `attach` starts the
+    live view server inside with `docker exec -d ... verk.py live` (it reuses
+    a running one). Inside the container the server listens on `0.0.0.0`;
+    the host's server finds verk containers with `docker ps` and `docker port`
+    and lists their runs on the same dashboard. Containers created before
+    0.5.0 have no published port and are listed as "no live port". See the
+    [live view design](build-the-live-view-described-in-users-u.md).
 *   **Limits.** The image is Linux. Toolchains beyond Node and Python are
     installed by the run, inside the allowlist, or added to the image. An
     existing repo that needs files outside its own checkout, a GPU or a

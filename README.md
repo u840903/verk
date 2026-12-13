@@ -52,6 +52,20 @@ If it stalls (the same failures 3 rounds in a row, 10 rounds used, a command ref
 /verk resume
 ```
 
+### Live view
+
+To watch your runs, type this in any Claude session:
+
+```text
+/verk:live
+```
+
+It starts a small server in the background and prints `http://127.0.0.1:7319`. The page lists every verk run on this machine: active runs first, then runs finished in the last 72 hours. Each shows its status (`running`, `with_you`, `stalled`, `silent`, `done`, `stopped` or `missing`) and when it last did something. Click a run to see its seven phases from preflight to PR, the stall question and its choices if it is stuck, the decisions it made without you, the checks at the baseline and in the latest round, and a ticker of phase changes, checks, stalls and subagents, with why each subagent was started and what it answered. The page updates every 2 seconds.
+
+The page is read-only and listens on 127.0.0.1 only; stall questions are still answered in the Claude session. Runs in verk's [container](#running-in-a-container) appear on the same dashboard. Stop the server with `/verk:live stop`. If port 7319 is taken, run `python3 scripts/verk.py live --port <n>` from the plugin folder.
+
+To feed the page, verk keeps a run index in `~/.verk/runs/` and an event log in `.verk/events.jsonl`. Two hooks, on agent spawns (`PreToolUse` for the `Agent` tool) and on `SubagentStop`, log each subagent's type, task description, the first 600 characters of its prompt and the first 800 of its answer, with tokens and keys masked. They exit at once in sessions that aren't running verk. No hook runs on other tool calls.
+
 ### Conventions
 
 If the [bruk](https://github.com/u840903/bruk) plugin is installed and has its `conventions` skill, verk reads it when it has to choose something the brief doesn't settle. Without it, those choices are logged as judgment calls.
@@ -72,7 +86,7 @@ container/run build
 container/run start u840903/my-repo
 ```
 
-You land in Claude inside `tmux`. Run `/verk <prompt>` and answer brainstorm. Detach with `Ctrl-b d` and walk away. Come back with `container/run attach u840903/my-repo`, and delete the container with `container/run rm u840903/my-repo` once the PR is open.
+You land in Claude inside `tmux`. `start` also publishes the container's live view on your Mac's loopback, so its run shows up in `/verk:live` on the host (containers created before verk 0.5.0 are listed as "no live port"; recreate them to get one). Run `/verk <prompt>` and answer brainstorm. Detach with `Ctrl-b d` and walk away. Come back with `container/run attach u840903/my-repo`, and delete the container with `container/run rm u840903/my-repo` once the PR is open.
 
 To allow more domains (another package registry, say), set `VERK_ALLOW_DOMAINS="example.org other.example"` before `start`. The image is Linux, so builds that need macOS won't work. Web search works there, but fetching pages is limited to the allowlist, so research is thinner; add documentation sites to `VERK_ALLOW_DOMAINS` if it matters. Neither will a repo that depends on files outside its own checkout (such as `file:../other` in `package.json`), or checks that need a GPU or a display; preflight shows this before you leave.
 
@@ -91,7 +105,7 @@ Close the PR, delete the remote and local `verk/<slug>` branch, and delete `.ver
 
 ```sh
 python3 -m unittest discover -s tests
-python3 -m py_compile scripts/verk.py
+python3 -m py_compile scripts/verk.py scripts/verk_live.py
 claude plugin validate .claude-plugin/plugin.json
 container/run build
 ```

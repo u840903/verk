@@ -352,7 +352,8 @@
   function renderRun(run) {
     if (run.notFound) {
       crumb.textContent = "";
-      add(app, el("p", "empty", "No such run. "), link(location.origin + "/#/", "Back to all runs"));
+      var home = el("a", null, "Back to all runs"); home.href = "#/";
+      add(app, el("p", "empty", "No such run."), home);
       return;
     }
     crumb.textContent = (run.repo_name || "") + " / " + (run.slug || "");

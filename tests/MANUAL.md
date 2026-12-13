@@ -132,7 +132,45 @@ In an empty repo, check that verk stops before creating anything:
     - [ ] That session ends its turn normally (the hook only follows the
       session that runs verk).
 
-## 10. Record
+## 10. Live view
+
+Run `/verk:live` and keep the page open during these.
+
+1.  **Dashboard** (`manual-dashboard`). During a real run in its review or
+    implement phase:
+    - [ ] Within 5 s the dashboard lists the run with the status and column
+      that the design's Status rules and Column rules give for its
+      `.verk/state.json`.
+    - [ ] Its flow view shows seven numbered columns with 02 to 06 outlined
+      as unattended, a decisions strip, an evidence card, and a ticker that
+      shows a new event within 5 s of it being written.
+2.  **Hook payloads** (`manual-hook-payloads`). During a real run in its
+    draft or review phase, open `.verk/events.jsonl`:
+    - [ ] `agent_started` lines carry `agent_type`, `description`, `prompt`
+      and, for agents spawned by the synthesizer, `parent_type`.
+    - [ ] `agent_finished` lines carry `agent_type`, `agent_id` and `answer`.
+    - [ ] If agents spawned by the synthesizer have no lines, record that,
+      then run one such spawn with a temporary debug hook that prints the
+      payload's `session_id`, and record whether it differs from
+      `state.session_id`.
+3.  **Stall card** (`manual-stall-card`). Make a throwaway run stall with
+    reason `repeat` (a plan check that always fails the same way for three
+    rounds):
+    - [ ] Within 5 s the flow view shows the stall card in red with the
+      failing check id, its first error line, "3 rounds run" and the choices
+      Hint and continue, More rounds and Stop.
+    - [ ] After you answer in the Claude session, the card disappears within
+      5 s.
+4.  **Container** (`manual-container`). Rebuild the image, run
+    `container/run start <owner/repo>` on a throwaway repo and start a run:
+    - [ ] The host dashboard lists the container's run, marked with the
+      container name, and its flow view works.
+    - [ ] A container created before this version is listed as "no live
+      port".
+5.  Run `/verk:live stop`.
+    - [ ] It prints `stopped`, and the page shows "server not responding".
+
+## 11. Record
 
 - Token use for the happy path (from `/cost`):
 - Wall-clock time from the end of brainstorm to the PR:
