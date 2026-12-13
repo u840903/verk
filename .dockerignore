@@ -5,3 +5,5 @@ hypothesis.md
 concepts_brief.md
 design_draft.md
 *_report.md
+web/node_modules/
+web/.vite/

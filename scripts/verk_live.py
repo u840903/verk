@@ -3,9 +3,12 @@
 Imported only by `verk.py live` and the tests. Standard library only.
 
 The server reads a run's files (see the design's file table) and turns them
-into one JSON snapshot; scripts/live/index.html draws it. Nothing here writes
-to a run's files or to the run index; the only file it writes is
-~/.verk/live.json, at start.
+into one JSON snapshot. The page that draws it is a built React app: its
+source is in web/, and `npm run build` there writes scripts/live/index.html,
+scripts/live/assets/ and scripts/live/build.json, which are committed so users
+never need Node. Nothing here writes to a run's files or to the run index; the
+only file it writes is ~/.verk/live.json, at start (and build.json, when a
+contributor runs `verk.py live stamp`).
 """
 from __future__ import annotations
 
@@ -19,6 +22,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -38,6 +42,9 @@ APP = "verk-live"
 DEFAULT_PORT = 7319
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / "live" / "index.html"
+ASSETS = HERE / "live" / "assets"
+STAMP = HERE / "live" / "build.json"
+WEB = HERE.parent / "web"
 VERK_SCRIPT = HERE / "verk.py"
 PLUGIN_JSON = HERE.parent / ".claude-plugin" / "plugin.json"
 
@@ -60,9 +67,28 @@ HEALTH_TIMEOUT_S = 1
 START_WAIT_S = 5
 PORT_FREE_WAIT_S = 3
 LOOPBACK_NAMES = ("127.0.0.1", "localhost", "[::1]")
-CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; "
-       "style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; "
-       "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+       "img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; "
+       "form-action 'none'; frame-ancestors 'none'")
+
+# The built page's files: only names like these, directly in ASSETS.
+ASSET_RE = re.compile(r"^[A-Za-z0-9._-]+\.(js|css|woff2|svg)$")
+ASSET_TYPES = {
+    "js": "text/javascript; charset=utf-8",
+    "css": "text/css; charset=utf-8",
+    "woff2": "font/woff2",
+    "svg": "image/svg+xml",
+}
+# The web/ files whose hash build.json records, besides everything in web/src/.
+WEB_SOURCE_FILES = ("index.html", "package.json", "package-lock.json", "vite.config.ts",
+                    "components.json")
+
+# Agent list.
+REVIEWER_TYPE_RE = re.compile(r"^egm:egm-[a-z0-9-]+$")
+REVIEWER_FILE_RE = re.compile(r"^(brainstorm|draft|review)-(egm-[a-z0-9-]+)-\d+(?:-\d+)?\.md$")
+AGENTS_MAX = 300
+RESULT_MAX = 4000
+RESULT_READ_MAX = 65536
 
 # (id, title, phase) of the seven flow columns.
 COLUMNS = (
@@ -270,29 +296,123 @@ def plugin_version() -> "str | None":
 
 # ---------------------------------------------------------------- open items and status
 
-def open_items(events: list) -> dict:
+def is_phantom(event: dict) -> bool:
+    """An agent_finished without an agent_type: Claude Code's own helper
+    agents log these, with no matching start and private answers."""
+    return event.get("kind") == "agent_finished" and not event.get("agent_type")
+
+
+def agent_pairs(events: list) -> list:
+    """Agent starts paired with their finishes, in start order: one pass.
+
+    Each entry is a dict: start (the agent_started event), index (its position
+    in events), phase (the run phase in effect at the start), finishes (a list
+    of (index, event)), agent_id and uncertain. A finish whose agent_id equals
+    that of an entry already closed merges into it; any other finish closes
+    the oldest open start of its agent_type, and the pairing is uncertain when
+    more than one start of that type was open.
+    """
+    entries, open_by_type, by_id = [], {}, {}
+    phase = None
+    for index, event in enumerate(events):
+        kind = event.get("kind")
+        if kind == "run_started":
+            phase = "preflight"
+        elif kind == "phase":
+            if event.get("phase") in PHASE_COLUMN:
+                phase = event.get("phase")
+        elif kind == "agent_started":
+            entry = {"start": event, "index": index, "phase": phase, "finishes": [],
+                     "agent_id": None, "uncertain": False}
+            entries.append(entry)
+            open_by_type.setdefault(event.get("agent_type"), []).append(entry)
+        elif kind == "agent_finished":
+            if is_phantom(event):
+                continue
+            agent_id = event.get("agent_id")
+            if isinstance(agent_id, str) and agent_id and agent_id in by_id:
+                by_id[agent_id]["finishes"].append((index, event))
+                continue
+            starts = open_by_type.get(event.get("agent_type"))
+            if not starts:
+                continue
+            entry = starts.pop(0)
+            entry["uncertain"] = len(starts) > 0
+            entry["finishes"].append((index, event))
+            if isinstance(agent_id, str) and agent_id:
+                entry["agent_id"] = agent_id
+                by_id[agent_id] = entry
+    return entries
+
+
+def last_answer(entry: dict):
+    """The newest non-null answer of an entry's finishes, or None."""
+    for _, finish in reversed(entry["finishes"]):
+        if finish.get("answer") is not None:
+            return finish.get("answer")
+    return None
+
+
+def agent_states(entries: list) -> None:
+    """Add window_end, children and state to each entry, without reading files.
+
+    An entry's window runs from its start to the next start of the same
+    agent_type. Its children are starts whose parent_type is its agent_type,
+    inside the window. State: running (no finish), waiting (finished, but a
+    child is not done or finished after it), done.
+    """
+    next_same = {}
+    for entry in reversed(entries):
+        atype = entry["start"].get("agent_type")
+        entry["window_end"] = next_same.get(atype)  # index of the next start, or None
+        next_same[atype] = entry
+    for entry in entries:
+        nxt = entry["window_end"]
+        entry["window_end"] = nxt["index"] if nxt else None
+        entry["window_end_ts"] = nxt["start"].get("ts") if nxt else None
+    # Children start after their parent, so walking backwards settles them first.
+    for i in range(len(entries) - 1, -1, -1):
+        entry = entries[i]
+        atype = entry["start"].get("agent_type")
+        end = entry["window_end"]
+        children = []
+        if atype:
+            for child in entries[i + 1:]:
+                if end is not None and child["index"] >= end:
+                    break
+                if child["start"].get("parent_type") == atype:
+                    children.append(child)
+        entry["children"] = children
+        if not entry["finishes"]:
+            entry["state"] = "running"
+            continue
+        last_finish = entry["finishes"][-1][0]
+        waiting = any(c["state"] != "done" for c in children) or any(
+            c["finishes"] and c["finishes"][-1][0] > last_finish for c in children)
+        entry["state"] = "waiting" if waiting else "done"
+
+
+def open_items(events: list, entries=None) -> dict:
     """Open agents and verify runs, and which finish closed which start.
 
-    An agent_started is open until a later agent_finished of the same
-    agent_type closes it, oldest first. 'pairs' maps id(start) to
-    (finish, uncertain); uncertain is true when two agents of that type were
-    open at once, so the pairing is a guess.
+    An agent is open while its state is running or waiting (agent_states).
+    'pairs' maps id(start) to (latest finish, uncertain, last answer).
     """
-    agents, verify, pairs = {}, {}, {}
+    if entries is None:
+        entries = agent_pairs(events)
+        agent_states(entries)
+    verify, pairs = {}, {}
+    for entry in entries:
+        if entry["finishes"]:
+            pairs[id(entry["start"])] = (entry["finishes"][-1][1], entry["uncertain"],
+                                         last_answer(entry))
     for event in events:
         kind = event.get("kind")
-        if kind == "agent_started":
-            agents.setdefault(event.get("agent_type"), []).append(event)
-        elif kind == "agent_finished":
-            starts = agents.get(event.get("agent_type"))
-            if starts:
-                uncertain = len(starts) > 1
-                pairs[id(starts.pop(0))] = (event, uncertain)
-        elif kind == "verify_started":
+        if kind == "verify_started":
             verify[str(event.get("round"))] = event
         elif kind == "verify_finished":
             verify.pop(str(event.get("round")), None)
-    still_open = [e for starts in agents.values() for e in starts]
+    still_open = [e["start"] for e in entries if e["state"] in ("running", "waiting")]
     return {"agents": still_open, "verify": list(verify.values()), "pairs": pairs}
 
 
@@ -312,7 +432,7 @@ def last_activity(repo: Path, state: dict, events: list):
     return max(times) if times else None
 
 
-def status(state, events: list, last, now: float) -> str:
+def status(state, events: list, last, now: float, items=None) -> str:
     """The run's status word; the first rule that matches wins."""
     if state is None:
         return "missing"
@@ -327,7 +447,7 @@ def status(state, events: list, last, now: float) -> str:
     if last is not None:
         idle = now - last
         if phase in UNATTENDED_PHASES:
-            items = open_items(events)
+            items = open_items(events) if items is None else items
             limit = SILENT_OPEN_S if (items["agents"] or items["verify"]) else SILENT_S
             if idle > limit:
                 return "silent"
@@ -619,18 +739,18 @@ def evidence(repo: Path, rounds=None, errors=None) -> dict:
 # ---------------------------------------------------------------- snapshot
 
 def ticker(events: list, items: dict) -> list:
-    """The newest events, newest first, without turn_end; agent starts carry
-    their (probable) answer."""
+    """The newest events, newest first, without turn_end or phantom finishes;
+    agent starts carry their (probable) answer."""
     open_ids = {id(e) for e in items["agents"]}
     out = []
     for event in reversed(events):
-        if event.get("kind") == "turn_end":
+        if event.get("kind") == "turn_end" or is_phantom(event):
             continue
         shown = dict(event)
         if event.get("kind") == "agent_started":
             shown["open"] = id(event) in open_ids
             pair = items["pairs"].get(id(event))
-            shown["answer"] = pair[0].get("answer") if pair else None
+            shown["answer"] = pair[2] if pair else None
             shown["finished_ts"] = pair[0].get("ts") if pair else None
             shown["answer_uncertain"] = bool(pair and pair[1])
         out.append(shown)
@@ -639,8 +759,120 @@ def ticker(events: list, items: dict) -> list:
     return out
 
 
-def snapshot(repo, now: float, entry=None) -> dict:
-    """Everything the page shows about one run, from its files only."""
+def agent_key(entry: dict, ordinal: int) -> str:
+    start = entry["start"]
+    text = f"{start.get('ts')}\0{start.get('agent_type')}\0{ordinal}"
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:10]
+
+
+def reviewer_files(egm_dir) -> list:
+    """(phase, mtime, path) for each result file in egm_dir/reviewers/, oldest
+    first. The directory is listed; no path is built from event data.
+    Symlinks and other names are skipped."""
+    found = []
+    folder = Path(egm_dir) / "reviewers"
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return found
+    for name in names:
+        m = REVIEWER_FILE_RE.match(name)
+        if not m:
+            continue
+        path = folder / name
+        try:
+            st = path.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        found.append((m.group(1), st.st_mtime, path))
+    found.sort(key=lambda f: (f[1], f[2].name))
+    return found
+
+
+def reviewer_file_of(name: str, phase: str, reviewer: str) -> bool:
+    """Whether a REVIEWER_FILE_RE name is <phase>-<reviewer>-<n>[-<m>].md for
+    exactly this reviewer (the pattern's own groups can't tell
+    egm-x-5-2.md from a reviewer named egm-x-5)."""
+    prefix = f"{phase}-{reviewer}-"
+    return name.startswith(prefix) and re.fullmatch(r"\d+(?:-\d+)?\.md",
+                                                    name[len(prefix):]) is not None
+
+
+def read_result_file(path: Path):
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(RESULT_READ_MAX + 1)
+    except OSError:
+        return None, False
+    cut = len(data) > RESULT_READ_MAX
+    text = redact(data[:RESULT_READ_MAX].decode("utf-8", errors="replace"))
+    if len(text) > RESULT_MAX:
+        cut = True
+    return verk.truncate(text, RESULT_MAX), cut
+
+
+def agent_list(entries: list, egm_dir) -> dict:
+    """The run payload's agents field, from agent_pairs() entries that went
+    through agent_states()."""
+    files = None
+    ordinals = {}
+    items = []
+    for entry in entries:
+        start = entry["start"]
+        atype = start.get("agent_type")
+        slot = (start.get("ts"), atype)
+        ordinal = ordinals.get(slot, 0)
+        ordinals[slot] = ordinal + 1
+        result, source, result_file, excerpt = None, None, None, False
+        if isinstance(atype, str) and REVIEWER_TYPE_RE.match(atype) and entry["phase"]:
+            if files is None:
+                files = reviewer_files(egm_dir)
+            begin = parse_ts(start.get("ts"))
+            end = parse_ts(entry.get("window_end_ts"))
+            for phase, when, path in files:
+                if phase != entry["phase"] or not reviewer_file_of(
+                        path.name, phase, atype[len("egm:"):]):
+                    continue
+                if begin is None or when < begin or (end is not None and when >= end):
+                    continue
+                text, cut = read_result_file(path)
+                if text is None:
+                    continue
+                result, source, result_file, excerpt = text, "file", path.name, cut
+                break
+        if source is None:
+            answer = last_answer(entry)
+            if answer is not None:
+                result, source = str(answer), "answer"
+                excerpt = result.endswith("\u2026")
+        children = entry["children"]
+        items.append({
+            "key": agent_key(entry, ordinal),
+            "agent_type": atype,
+            "description": start.get("description"),
+            "prompt": start.get("prompt"),
+            "phase": entry["phase"],
+            "parent_type": start.get("parent_type"),
+            "state": entry["state"],
+            "started_at": start.get("ts"),
+            "finished_at": entry["finishes"][-1][1].get("ts") if entry["finishes"] else None,
+            "result": result,
+            "result_source": source,
+            "result_file": result_file,
+            "excerpt": excerpt,
+            "uncertain": entry["uncertain"],
+            "children": {"started": len(children),
+                         "done": sum(1 for c in children if c["state"] == "done")},
+        })
+    truncated = len(items) > AGENTS_MAX
+    return {"items": items[-AGENTS_MAX:], "truncated": truncated}
+
+
+def snapshot(repo, now: float, entry=None, agents=True) -> dict:
+    """Everything the page shows about one run, from its files only. The
+    agent list (and its file reads) is left out when agents is false."""
     repo = Path(repo)
     entry = entry or {}
     errors = []
@@ -654,13 +886,15 @@ def snapshot(repo, now: float, entry=None) -> dict:
     events = read_events(repo) if present else []
     rounds = read_rounds(repo, errors) if present else {}
     last = last_activity(repo, s, events) if present else None
-    status_ = status(state, events, last, now)
+    entries = agent_pairs(events)
+    agent_states(entries)
+    items = open_items(events, entries)
+    status_ = status(state, events, last, now, items)
     cols = columns(repo, state, status_, rounds=rounds, errors=errors)
-    items = open_items(events)
     decisions_text = read_text(safe_path(repo, s.get("decisions_file"))) if present else None
     run_id = s.get("run_id") or entry.get("run_id")
     started = s.get("started_at") or entry.get("started_at")
-    return {
+    snap = {
         "api": API,
         "id": run_id,
         "repo": str(repo),
@@ -689,12 +923,15 @@ def snapshot(repo, now: float, entry=None) -> dict:
         "evidence": evidence(repo, rounds=rounds, errors=errors),
         "events": ticker(events, items),
     }
+    if agents:
+        snap["agents"] = agent_list(entries, repo / ".verk" / "egm")
+    return snap
 
 
 def summary(snap: dict) -> dict:
     """A run as the dashboard lists it."""
     out = {k: v for k, v in snap.items()
-           if k not in ("columns", "decisions", "evidence", "events")}
+           if k not in ("columns", "decisions", "evidence", "events", "agents")}
     out["current_column"] = current_column(snap.get("columns") or [], snap.get("phase"))
     return out
 
@@ -829,7 +1066,7 @@ def container_run(name: str, run_id: str):
 # ---------------------------------------------------------------- server
 
 def runs_payload(home, now: float) -> dict:
-    runs = [dict(summary(snapshot(repo, now, entry)), where="local")
+    runs = [dict(summary(snapshot(repo, now, entry, agents=False)), where="local")
             for entry, repo in visible_runs(home, now)]
     more, containers = container_runs()
     runs.extend(more)
@@ -864,6 +1101,32 @@ def host_allowed(host) -> bool:
     if rest and not re.match(r"^:\d{1,5}$", rest):
         return False
     return name in LOOPBACK_NAMES
+
+
+def asset_path(url_path: str):
+    """The file in ASSETS that /assets/<name> names, or None. The name must
+    match ASSET_RE both raw and unquoted, and the file must sit directly in
+    ASSETS."""
+    prefix = "/assets/"
+    if not isinstance(url_path, str) or not url_path.startswith(prefix):
+        return None
+    raw = url_path[len(prefix):]
+    name = urllib.parse.unquote(raw)
+    for candidate in (raw, name):
+        if not ASSET_RE.match(candidate) or ".." in candidate or "/" in candidate:
+            return None
+    base = ASSETS.resolve()
+    try:
+        path = (ASSETS / name).resolve()
+    except (OSError, RuntimeError):
+        return None
+    if path.parent != base or not path.is_file():
+        return None
+    return path
+
+
+def asset_type(path: Path) -> str:
+    return ASSET_TYPES[path.suffix.lstrip(".")]
 
 
 def etag_for(body: bytes) -> str:
@@ -934,6 +1197,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             if path in ("/", "/index.html"):
                 self._send(200, PAGE.read_bytes(), "text/html; charset=utf-8")
+            elif path.startswith("/assets/"):
+                found = asset_path(path)
+                body = None
+                if found is not None:
+                    try:
+                        body = found.read_bytes()
+                    except OSError:
+                        body = None
+                if body is None:
+                    self._json(404, {"error": "not found"})
+                else:
+                    self._send(200, body, asset_type(found))
             elif path == "/api/health":
                 self._json(200, {"app": APP, "version": self.server.version, "api": API,
                                  "pid": os.getpid()})
@@ -968,6 +1243,60 @@ def make_server(host: str, port: int, home) -> LiveServer:
     server.home = Path(home)
     server.version = plugin_version()
     return server
+
+
+# ---------------------------------------------------------------- build stamp
+
+def source_files(web_dir) -> list:
+    """The web/ source files the build stamp hashes, as (relative posix path,
+    Path), sorted. Paths with a part starting with '.' or named node_modules
+    are skipped."""
+    web_dir = Path(web_dir)
+    candidates = []
+    src = web_dir / "src"
+    if src.is_dir():
+        candidates.extend(p for p in src.rglob("*"))
+    candidates.extend(web_dir / name for name in WEB_SOURCE_FILES)
+    candidates.extend(web_dir.glob("tsconfig*.json"))
+    out = {}
+    for path in candidates:
+        if not path.is_file():
+            continue
+        relative = path.relative_to(web_dir)
+        if any(part.startswith(".") or part == "node_modules" for part in relative.parts):
+            continue
+        out[relative.as_posix()] = path
+    return sorted(out.items())
+
+
+def source_hash(web_dir) -> str:
+    """SHA-256 over each source file's relative path and bytes (CRLF as LF)."""
+    digest = hashlib.sha256()
+    for name, path in source_files(web_dir):
+        digest.update(name.encode("utf-8") + b"\0")
+        digest.update(path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
+    return digest.hexdigest()
+
+
+def built_files(assets_dir=None) -> list:
+    """Every file under the assets folder, as 'assets/<name>', sorted."""
+    assets_dir = Path(assets_dir or ASSETS)
+    try:
+        paths = [p for p in assets_dir.rglob("*") if p.is_file()]
+    except OSError:
+        return []
+    return sorted("assets/" + p.relative_to(assets_dir).as_posix() for p in paths)
+
+
+def write_stamp(web_dir=None, assets_dir=None, stamp=None) -> str:
+    """Write build.json for the current web/ source and built assets; returns
+    the source hash. `npm run build` calls this after `vite build`."""
+    value = source_hash(web_dir or WEB)
+    body = {"source_sha256": value, "files": built_files(assets_dir)}
+    path = Path(stamp or STAMP)
+    atomic_write(path, json.dumps(body, indent=2, sort_keys=True) + "\n")
+    os.chmod(path, 0o644)
+    return value
 
 
 # ---------------------------------------------------------------- lifecycle
@@ -1120,6 +1449,9 @@ def main(args) -> int:
             raise LiveError("--port must be from 0 to 65535")
         if args.action == "stop":
             return stop()
+        if args.action == "stamp":
+            print(write_stamp())
+            return 0
         if args.foreground:
             return serve(port)
         return start(port)

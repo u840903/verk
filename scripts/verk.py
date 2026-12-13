@@ -1225,6 +1225,8 @@ def hook_event(event: dict) -> None:
         if not run:
             return
         agent_type = text_or_none(event.get("agent_type"))
+        if not agent_type:
+            return  # Claude Code's own helper agents: no start, private answers
         append_event(run[0], "agent_finished", f"{agent_type or 'agent'} finished",
                      source="hook", agent_type=agent_type,
                      agent_id=text_or_none(event.get("agent_id")),
@@ -1320,7 +1322,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_hook)
 
     p = sub.add_parser("live", help="start or stop the live view server")
-    p.add_argument("action", nargs="?", choices=("stop",), default=None)
+    p.add_argument("action", nargs="?", choices=("stop", "stamp"), default=None,
+                   help="stop the server, or stamp the built page (contributors)")
     p.add_argument("--port", type=int, default=7319)
     p.add_argument("--foreground", action="store_true", help="serve in this process")
     p.set_defaults(func=cmd_live)

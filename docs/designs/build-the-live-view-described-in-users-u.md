@@ -638,6 +638,10 @@ The `live` command prints with `json.dumps` on one line, not with verk.py's
 
 ### Page (`scripts/live/index.html`)
 
+> **Superseded.** The page is now a React app built from `web/`; see
+> [this-view-looks-too-unpolished-http-127.md](this-view-looks-too-unpolished-http-127.md).
+> This section describes the original hand-written page.
+
 One HTML file with inline CSS and JS. It has no external assets, no build
 step and no framework.
 

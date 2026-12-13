@@ -173,6 +173,21 @@ EGM's skills can't be started with the Skill tool. To run one:
     it; verify claims against the code)` as part of the skill's input, and
     give the absolute path of `.verk/codebase.md` in every reviewer and
     synthesizer task. The summary can be wrong; the code is the truth.
+6.  **Reviewer result files**, for the live view's agent list. Whoever
+    dispatches EGM reviewers saves each reviewer's returned findings,
+    unchanged, to `.verk/egm/reviewers/<phase>-<reviewer>-<n>.md`:
+    - `<phase>` is verk's phase: `brainstorm`, `draft` or `review`.
+    - `<reviewer>` is the registered type without `egm:`, for example
+      `egm-zoom-out`.
+    - `<n>` is EGM's stage number (5 to 9) in draft and review, and `1` in
+      brainstorm.
+    - If the name exists, add `-2`, `-3` and so on. Never overwrite a file.
+
+    In brainstorm, the synthesizer dispatches the reviewers, so its task text
+    names these files and tells it to write each one as soon as that
+    reviewer returns. When you dispatch reviewers yourself (draft and review
+    stages), write the files yourself. Example:
+    `.verk/egm/reviewers/review-egm-zoom-out-8.md`.
 
 ## 4. Phase 1: Brainstorm (attended)
 
@@ -180,6 +195,9 @@ EGM's skills can't be started with the Skill tool. To run one:
 - Run `egm-brainstorm` (step 3) with the user's prompt, exactly as EGM wrote
   it. The user answers its questions, including the readiness gate and the
   alignment check in Step 4.1.
+- In the synthesizer's task text, include step 3 item 6: it saves each
+  reviewer's findings to `.verk/egm/reviewers/brainstorm-<reviewer>-1.md`
+  (absolute path), adding `-2`, `-3` if the name exists.
 - **Existing repo:** before the alignment check in Step 4.1, make sure the
   brief settles these, and ask the user yourself about any it doesn't (they
   are still here):
